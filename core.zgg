@@ -351,8 +351,8 @@ export func image(src, mime) {
 // 十六进制里一个字节占两个字符，事件分隔符只能从偶数下标开始。
 
 func sseBoundaryHex(hexBuf) {
-	p1 := findHexEven(hexBuf, '0a0a')
-	p2 := findHexEven(hexBuf, '0d0a0d0a')
+	p1 := findHex(hexBuf, '0a0a')
+	p2 := findHex(hexBuf, '0d0a0d0a')
 	if p1 < 0 && p2 < 0 {
 		return nil
 	}
@@ -362,8 +362,9 @@ func sseBoundaryHex(hexBuf) {
 	return [p2, 8]
 }
 
-// 只接受偶数下标的匹配，避免把两个字节的半个十六进制位误判成分隔符
-func findHexEven(hexBuf, pattern) {
+// 在十六进制串里查找字节模式，只接受偶数下标的匹配，
+// 避免把两个字节的半个十六进制位误判成分隔符（stdio 的行切分也用它）
+export func findHex(hexBuf, pattern) {
 	from := 0
 	while true {
 		p := hexBuf.indexOf(pattern, from)

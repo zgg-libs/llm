@@ -1,0 +1,47 @@
+// mcp_http.zgg —— 把 MCP 服务挂到 Streamable HTTP 上
+//
+// 启动：
+//   zgg examples/mcp_http.zgg
+//
+// 调用：
+//   curl -s http://127.0.0.1:8077/mcp \
+//     -H 'Content-Type: application/json' \
+//     -H 'MCP-Protocol-Version: 2026-07-28' \
+//     -H 'Mcp-Method: tools/list' \
+//     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}'
+//
+// 也可以不带版本头，按旧版协议使用（initialize 握手）。
+
+llm := import('../index')
+
+echo := llm.mcp.tool('echo', '原样返回输入文本', {text: 'string'}, args => args.text)
+
+fetch := llm.mcp.tool('fetch_text', '抓取一个网页并返回前 4000 字符', {
+	url: 'string',
+}, args => {
+	// 示例而已：生产环境请加域名白名单/大小限制
+	text := @http.getText(args.url)
+	return text.substr(0, 4000)
+})
+
+server := llm.mcp.Server({
+	name:         'zgg-http-mcp',
+	version:      '0.2.0',
+	instructions: '通过 HTTP 暴露的 ZGG 工具集。',
+	tools:        [echo, fetch],
+	resources: [
+		llm.mcp.resource('mem://version', {
+			name:     'version',
+			mimeType: 'text/plain',
+			read:     uri => 'llm 0.2.0',
+		}),
+	],
+})
+
+http := @http.createServer()
+http.route('/health', ctx => ctx.writeJson(200, {ok: true}))
+server.mount(http, '/mcp')
+
+println('MCP endpoint: http://127.0.0.1:8077/mcp')
+println('health:       http://127.0.0.1:8077/health')
+http.serve('127.0.0.1:8077')

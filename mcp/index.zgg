@@ -1,0 +1,732 @@
+// mcp/index.zgg —— 把 ZGG 函数暴露成 MCP 服务
+//
+// MCP（Model Context Protocol）就是一个 JSON-RPC 2.0 协议，分两层：
+//   协议层：tools / resources / prompts / server-discover / initialize ...
+//   传输层：stdio（一行一个 JSON）或 Streamable HTTP（一次 POST 一个 JSON）
+//
+// 这里只实现协议，stdio.zgg / http.zgg 负责搬运字节。
+//
+// 同时支持两代协议，按请求自动切换：
+//   旧版（2024-11-05 ~ 2025-11-25）：initialize 握手、ping、logging/setLevel
+//   新版（2026-07-28 起）：无握手、server/discover、每个结果带 resultType
+//
+// 用法（stdio，给 Claude Desktop / Cursor 之类用）：
+//   server := llm.mcp.Server({name: 'zgg-tools', tools: [...]})
+//   server.serveStdio()
+//
+// 用法（HTTP）：
+//   server := llm.mcp.Server({tools: [...]})
+//   server.mount(@http.createServer(), '/mcp').serve('127.0.0.1:8077')
+
+core := import('../core')
+toolsMod := import('../tools')
+versionMod := import('../version')
+stdio := import('./stdio')
+httpTransport := import('./http')
+gos := import('gostd/os')
+
+// 当前支持的协议版本，新版在前
+SUPPORTED_VERSIONS := ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
+MODERN_VERSION := '2026-07-28'
+LEGACY_VERSION := '2025-06-18'
+TOOL_NAME_RE := r'^[A-Za-z0-9_.-]{1,128}$'
+SERVER_INFO_KEY := 'io.modelcontextprotocol/serverInfo'
+PROTOCOL_VERSION_KEY := 'io.modelcontextprotocol/protocolVersion'
+
+// ---------------------------------------------------------------- 便捷构造
+
+// 直接复用 llm.tool，MCP 服务里定义工具的手感和 Agent 完全一致
+export func tool(name, description, params, handler) {
+	return toolsMod.tool(name, description, params, handler)
+}
+
+export func resource(uri, options) {
+	opts := options ?? {}
+	assert str(uri ?? '') != '', 'mcp.resource 需要 uri'
+	return {...opts, uri: str(uri)}
+}
+
+export func prompt(name, options) {
+	opts := options ?? {}
+	assert str(name ?? '') != '', 'mcp.prompt 需要 name'
+	return {...opts, name: str(name)}
+}
+
+// MCP 的图片内容块（data 是 base64，不是 URL）；
+// 传 http(s) 地址时会先下载再内联。
+export func image(src, mime) {
+	p := core.image(src, mime)
+	mimeType := p.mime ?? 'image/png'
+	if !core.isNil(p.base64) {
+		return {type: 'image', data: p.base64, mimeType: mimeType}
+	}
+	bs := @http.get(p.url)!
+	return {type: 'image', data: bs.base64(), mimeType: mimeType}
+}
+
+// stdio 模式下 stdout 是协议通道，日志必须写 stderr
+export func log(msg) {
+	gos.Stderr.WriteString('${@time.now().format('%H:%M:%S')} [mcp] ${str(msg ?? '')}\n')
+}
+
+// 一次到位：建服务并阻塞跑 stdio
+export func serve(options) {
+	Server(options).serveStdio()
+}
+
+// 一次到位：建服务并挂到已有 HTTP server 上
+export func mount(httpServer, options, path) {
+	s := Server(options)
+	s.mount(httpServer, path)
+	return s
+}
+
+// ---------------------------------------------------------------- 服务端
+
+export class Server {
+
+	__init__(options) {
+		options = options ?? {}
+		this.name = str(options.name ?? 'zgg-mcp')
+		this.version = str(options.version ?? versionMod.value)
+		this.title = options.title
+		this.instructions = str(options.instructions ?? '')
+		this.modernVersion = str(options.modernVersion ?? MODERN_VERSION)
+		this.legacyVersion = str(options.legacyVersion ?? LEGACY_VERSION)
+		this.supportedVersions = options.supportedVersions ?? SUPPORTED_VERSIONS
+		this.modernVersions = options.modernVersions ?? [this.modernVersion]
+		// 严格模式会按 2026-07-28 规范校验 MCP-Protocol-Version / Mcp-Method 请求头
+		this.strictHeaders = options.strictHeaders ?? false
+		this.logger = options.logger
+		this.logLevel = 'info'
+		this.initialized = false
+		this.tools = normalizeTools(options.tools ?? [])
+		this.resources = normalizeResources(options.resources ?? [])
+		this.templates = normalizeTemplates(options.resourceTemplates ?? [])
+		this.prompts = normalizePrompts(options.prompts ?? [])
+	}
+
+	// ------------------------------------------------------------ 传输入口
+
+	// 处理一条 JSON-RPC 文本，返回响应文本；通知返回 nil
+	// transport 可带 {protocolVersion}，HTTP 层用它标记请求代际
+	handle(text, transport) {
+		r := core.tryDecode(text)
+		if !r[0] {
+			return core.encode(this._error(nil, -32700, 'Parse error: ' + r[1]))
+		}
+		msg := r[1]
+		if msg is Array {
+			rv := []
+			for item in msg {
+				resp := this.handleMessage(item, transport)
+				if resp != nil {
+					rv.push(resp)
+				}
+			}
+			if len(rv) == 0 {
+				return nil
+			}
+			return core.encode(rv)
+		}
+		resp := this.handleMessage(msg, transport)
+		if resp == nil {
+			return nil
+		}
+		return core.encode(resp)
+	}
+
+	// stdio 传输，阻塞到 stdin EOF
+	serveStdio() {
+		stdio.serve(this)
+	}
+
+	// 把 MCP 端点挂到 @http.createServer() 上
+	mount(httpServer, path) {
+		return httpTransport.mount(this, httpServer, path)
+	}
+
+	// 想自己控制路由时，取出一个 ctx => void 的处理函数
+	httpHandler() {
+		return httpTransport.handler(this)
+	}
+
+	info() {
+		return {
+			name:      this.name,
+			version:   this.version,
+			tools:     len(this.tools),
+			resources: len(this.resources) + len(this.templates),
+			prompts:   len(this.prompts),
+			versions:  this.supportedVersions,
+		}
+	}
+
+	// ------------------------------------------------------------ JSON-RPC
+
+	handleMessage(msg, transport) {
+		if !(msg is Object) {
+			return this._error(nil, -32600, 'Invalid Request')
+		}
+		id := msg.id
+		notification := isUndefined(id)
+		method := str(msg.method ?? '')
+		if msg.jsonrpc != '2.0' || method == '' {
+			if notification {
+				return nil
+			}
+			return this._error(id, -32600, 'Invalid Request')
+		}
+		modern := this._isModern(method, msg.params, transport)
+		if method.startsWith('notifications/') {
+			if method == 'notifications/initialized' {
+				this.initialized = true
+			}
+			return nil
+		}
+		params := msg.params ?? {}
+		if !(params is Object) {
+			if notification {
+				return nil
+			}
+			return this._error(id, -32602, 'params 必须是对象')
+		}
+		outcome := nil
+		try {
+			outcome = this._call(method, params, modern)
+		} catch (e) {
+			if notification {
+				return nil
+			}
+			return this._error(id, -32603, e.message)
+		}
+		if !outcome.ok {
+			if notification {
+				return nil
+			}
+			return this._error(id, outcome.code, outcome.message)
+		}
+		if notification {
+			return nil
+		}
+		return this._ok(id, outcome.result, modern)
+	}
+
+	// 有每请求 _meta（新版）或传输层声明新版时，按新版语义回包
+	_isModern(method, params, transport) {
+		if method == 'initialize' {
+			return false
+		}
+		if method == 'server/discover' {
+			return true
+		}
+		if params is Object && params._meta is Object {
+			if !isUndefined(params._meta[PROTOCOL_VERSION_KEY]) {
+				return true
+			}
+		}
+		if transport is Object && str(transport.protocolVersion ?? '') == this.modernVersion {
+			return true
+		}
+		return false
+	}
+
+	_ok(id, result, modern) {
+		if modern {
+			result.resultType = 'complete'
+			meta := result._meta
+			if !(meta is Object) {
+				meta = {}
+			}
+			meta[SERVER_INFO_KEY] = {name: this.name, version: this.version}
+			result._meta = meta
+		}
+		rv := {jsonrpc: '2.0', id: id, result: result}
+		return rv
+	}
+
+	_error(id, code, message) {
+		return {jsonrpc: '2.0', id: id, error: {code: code, message: str(message)}}
+	}
+
+	// ------------------------------------------------------------ 方法分发
+
+	_call(method, params, modern) {
+		switch method {
+			case 'initialize':
+				return {ok: true, result: this._initialize(params)}
+			case 'server/discover':
+				return {ok: true, result: this._discover()}
+			case 'ping':
+				return {ok: true, result: {}}
+			case 'tools/list':
+				return this._listTools()
+			case 'tools/call':
+				return this._callTool(params)
+			case 'resources/list':
+				return this._listResources()
+			case 'resources/templates/list':
+				return this._listTemplates()
+			case 'resources/read':
+				return this._readResource(params, modern)
+			case 'prompts/list':
+				return this._listPrompts()
+			case 'prompts/get':
+				return this._getPrompt(params)
+			case 'logging/setLevel':
+				this.logLevel = str(params.level ?? this.logLevel)
+				return {ok: true, result: {}}
+			case 'completion/complete':
+				return {ok: true, result: {completion: {values: [], hasMore: false}}}
+			default:
+				return {ok: false, code: -32601, message: 'Method not found: ' + method}
+		}
+	}
+
+	// ------------------------------------------------------------ 初始化 / 发现
+
+	_capabilities(modern) {
+		caps := {}
+		if len(this.tools) > 0 {
+			caps.tools = {listChanged: false}
+		}
+		if len(this.resources) + len(this.templates) > 0 {
+			caps.resources = {listChanged: false, subscribe: false}
+		}
+		if len(this.prompts) > 0 {
+			caps.prompts = {listChanged: false}
+		}
+		if !modern {
+			// 旧版有 logging 能力；新版改为每次请求的 _meta 控制
+			caps.logging = {}
+		}
+		return caps
+	}
+
+	// 旧版握手
+	_initialize(params) {
+		requested := str(params.protocolVersion ?? '')
+		version := this.legacyVersion
+		if requested in this.supportedVersions && requested != this.modernVersion {
+			version = requested
+		}
+		info := {name: this.name, version: this.version}
+		if !core.isNil(this.title) {
+			info.title = str(this.title)
+		}
+		rv := {
+			protocolVersion: version,
+			capabilities:    this._capabilities(false),
+			serverInfo:      info,
+		}
+		if this.instructions != '' {
+			rv.instructions = this.instructions
+		}
+		return rv
+	}
+
+	// 新版发现：一次拿到版本、能力、身份
+	_discover() {
+		rv := {
+			supportedVersions: this.modernVersions,
+			capabilities:      this._capabilities(true),
+			_meta:             {[SERVER_INFO_KEY]: {name: this.name, version: this.version}},
+		}
+		if !core.isNil(this.title) {
+			rv._meta[SERVER_INFO_KEY].title = str(this.title)
+		}
+		if this.instructions != '' {
+			rv.instructions = this.instructions
+		}
+		return rv
+	}
+
+	// ------------------------------------------------------------ tools
+
+	_listTools() {
+		items := []
+		for t in this.tools {
+			item := {
+				name:        t.name,
+				description: t.description,
+				inputSchema: t.inputSchema,
+			}
+			if !core.isNil(t.title) {
+				item.title = t.title
+			}
+			if !core.isNil(t.annotations) {
+				item.annotations = t.annotations
+			}
+			items.push(item)
+		}
+		return {ok: true, result: {tools: items}}
+	}
+
+	_callTool(params) {
+		name := str(params.name ?? '')
+		t := this._findTool(name)
+		if t == nil {
+			return {ok: false, code: -32602, message: 'Unknown tool: ' + name}
+		}
+		args := params.arguments ?? {}
+		if !(args is Object) {
+			return {ok: false, code: -32602, message: 'tools/call 的 arguments 必须是对象'}
+		}
+		try {
+			return {ok: true, result: toolResult(t.handler(args))}
+		} catch (e) {
+			return {
+				ok:     true,
+				result: {
+					content: [{type: 'text', text: '工具执行失败: ' + e.message}],
+					isError: true,
+				},
+			}
+		}
+	}
+
+	// ------------------------------------------------------------ resources
+
+	_listResources() {
+		items := []
+		for r in this.resources {
+			item := {uri: r.uri, name: r.name}
+			if !core.isNil(r.description) {
+				item.description = r.description
+			}
+			if !core.isNil(r.mimeType) {
+				item.mimeType = r.mimeType
+			}
+			items.push(item)
+		}
+		return {ok: true, result: {resources: items}}
+	}
+
+	_listTemplates() {
+		items := []
+		for t in this.templates {
+			item := {uriTemplate: t.uriTemplate, name: t.name}
+			if !core.isNil(t.description) {
+				item.description = t.description
+			}
+			if !core.isNil(t.mimeType) {
+				item.mimeType = t.mimeType
+			}
+			items.push(item)
+		}
+		return {ok: true, result: {resourceTemplates: items}}
+	}
+
+	_readResource(params, modern) {
+		uri := str(params.uri ?? '')
+		r := this._findResource(uri)
+		if r == nil {
+			// 新版规定 -32602；旧版用 -32002，两边客户端都能接受
+			code := modern ? -32602 : -32002
+			return {ok: false, code: code, message: 'Resource not found: ' + uri}
+		}
+		value := r.read(uri)
+		return {ok: true, result: {contents: resourceContents(uri, r, value)}}
+	}
+
+	// ------------------------------------------------------------ prompts
+
+	_listPrompts() {
+		items := []
+		for p in this.prompts {
+			item := {name: p.name, description: p.description}
+			if len(p.arguments) > 0 {
+				item.arguments = p.arguments
+			}
+			if !core.isNil(p.title) {
+				item.title = p.title
+			}
+			items.push(item)
+		}
+		return {ok: true, result: {prompts: items}}
+	}
+
+	_getPrompt(params) {
+		name := str(params.name ?? '')
+		p := this._findPrompt(name)
+		if p == nil {
+			return {ok: false, code: -32602, message: 'Unknown prompt: ' + name}
+		}
+		args := params.arguments ?? {}
+		if !(args is Object) {
+			return {ok: false, code: -32602, message: 'prompts/get 的 arguments 必须是对象'}
+		}
+		for a in p.arguments {
+			if a.required == true && core.isBlank(args[a.name]) {
+				return {ok: false, code: -32602, message: '缺少必填参数: ' + a.name}
+			}
+		}
+		value := p.get(args)
+		rv := {messages: promptMessages(value)}
+		if p.description != '' {
+			rv.description = p.description
+		}
+		return {ok: true, result: rv}
+	}
+
+	// ------------------------------------------------------------ 查找
+
+	_findTool(name) {
+		for t in this.tools {
+			if t.name == name {
+				return t
+			}
+		}
+		return nil
+	}
+
+	_findResource(uri) {
+		for r in this.resources {
+			if r.uri == uri {
+				return r
+			}
+		}
+		for t in this.templates {
+			if !core.isNil(t.match) {
+				if t.match(uri) {
+					return t
+				}
+			} else if uri.startsWith(templatePrefix(t.uriTemplate)) {
+				return t
+			}
+		}
+		return nil
+	}
+
+	_findPrompt(name) {
+		for p in this.prompts {
+			if p.name == name {
+				return p
+			}
+		}
+		return nil
+	}
+}
+
+// ---------------------------------------------------------------- 归一化
+
+func normalizeTools(list) {
+	rv := []
+	seen := {}
+	for t in list {
+		assert t is Object, 'MCP 工具必须是对象'
+		name := str(t.name ?? '')
+		assert name != '', 'MCP 工具缺少 name'
+		assert len(@regex.find(TOOL_NAME_RE, name)) > 0, 'MCP 工具名只能包含字母/数字/下划线/连字符/点，且不超过 128 字符: ' + name
+		assert !seen[name], 'MCP 工具名重复: ' + name
+		seen[name] = true
+		handler := t.handler ?? t.call
+		assert isCallable(handler), 'MCP 工具 ${name} 缺少可调用的 handler'
+		item := {
+			name:        name,
+			description: str(t.description ?? ''),
+			inputSchema: t.inputSchema ?? t.parameters ?? {type: 'object', properties: {}},
+			handler:     handler,
+		}
+		if !core.isNil(t.title) {
+			item.title = str(t.title)
+		}
+		if !core.isNil(t.annotations) {
+			item.annotations = t.annotations
+		}
+		rv.push(item)
+	}
+	return rv
+}
+
+func normalizeResources(list) {
+	rv := []
+	seen := {}
+	for r in list {
+		assert r is Object, 'MCP resource 必须是对象'
+		uri := str(r.uri ?? '')
+		assert uri != '', 'MCP resource 缺少 uri'
+		assert !seen[uri], 'MCP resource uri 重复: ' + uri
+		seen[uri] = true
+		read := r.read ?? r.get
+		assert isCallable(read), 'MCP resource ${uri} 缺少 read'
+		item := {uri: uri, name: str(r.name ?? uri), read: read}
+		if !core.isNil(r.description) {
+			item.description = str(r.description)
+		}
+		if !core.isNil(r.mimeType) {
+			item.mimeType = str(r.mimeType)
+		}
+		rv.push(item)
+	}
+	return rv
+}
+
+func normalizeTemplates(list) {
+	rv := []
+	for t in list {
+		assert t is Object, 'MCP resourceTemplate 必须是对象'
+		uriTemplate := str(t.uriTemplate ?? '')
+		assert uriTemplate != '', 'MCP resourceTemplate 缺少 uriTemplate'
+		read := t.read ?? t.get
+		assert isCallable(read), 'MCP resourceTemplate ${uriTemplate} 缺少 read'
+		item := {uriTemplate: uriTemplate, name: str(t.name ?? uriTemplate), read: read}
+		if !core.isNil(t.description) {
+			item.description = str(t.description)
+		}
+		if !core.isNil(t.mimeType) {
+			item.mimeType = str(t.mimeType)
+		}
+		if !core.isNil(t.match) {
+			item.match = t.match
+		}
+		rv.push(item)
+	}
+	return rv
+}
+
+func normalizePrompts(list) {
+	rv := []
+	seen := {}
+	for p in list {
+		assert p is Object, 'MCP prompt 必须是对象'
+		name := str(p.name ?? '')
+		assert name != '', 'MCP prompt 缺少 name'
+		assert !seen[name], 'MCP prompt 重名: ' + name
+		seen[name] = true
+		get := p.get ?? p.build
+		assert isCallable(get), 'MCP prompt ${name} 缺少 get'
+		item := {
+			name:        name,
+			description: str(p.description ?? ''),
+			arguments:   normalizePromptArgs(p.arguments ?? []),
+			get:         get,
+		}
+		if !core.isNil(p.title) {
+			item.title = str(p.title)
+		}
+		rv.push(item)
+	}
+	return rv
+}
+
+func normalizePromptArgs(list) {
+	rv := []
+	for a in list {
+		if a is Str {
+			rv.push({name: a, required: false})
+		} else {
+			assert a is Object && !core.isNil(a.name), 'MCP prompt argument 必须有 name'
+			item := {name: str(a.name), required: a.required ?? false}
+			if !core.isNil(a.description) {
+				item.description = str(a.description)
+			}
+			rv.push(item)
+		}
+	}
+	return rv
+}
+
+func templatePrefix(uriTemplate) {
+	p := str(uriTemplate).indexOf('{')
+	if p < 0 {
+		return str(uriTemplate)
+	}
+	return str(uriTemplate).substr(0, p)
+}
+
+// ---------------------------------------------------------------- 结果转换
+
+// 工具返回值 -> MCP CallToolResult
+//   字符串        -> 一段 text
+//   {content, isError} / 单个内容块（如 mcp.image()）-> 原样透传
+//   {structuredContent} -> 结构化内容 + 文本兜底
+//   其他          -> JSON 序列化后作为 text
+func toolResult(value) {
+	if value is Object {
+		if !isUndefined(value.content) && value.content is Array {
+			rv := {content: value.content}
+			if !isUndefined(value.isError) {
+				rv.isError = value.isError
+			}
+			return rv
+		}
+		if !isUndefined(value.structuredContent) {
+			rv := {
+				content:           [{type: 'text', text: core.encode(value.structuredContent)}],
+				structuredContent: value.structuredContent,
+			}
+			if !isUndefined(value.isError) {
+				rv.isError = value.isError
+			}
+			return rv
+		}
+		if !isUndefined(value.type) {
+			return {content: [value]}
+		}
+	}
+	if value is Str {
+		return {content: [{type: 'text', text: value}]}
+	}
+	if value is Nil || value == undefined {
+		return {content: [{type: 'text', text: ''}]}
+	}
+	return {content: [{type: 'text', text: core.encode(value)}]}
+}
+
+// resources/read 的返回值 -> contents 数组
+func resourceContents(uri, res, value) {
+	mime := res.mimeType ?? 'text/plain'
+	if core.isNil(value) {
+		return [{uri: uri, mimeType: mime, text: ''}]
+	}
+	if value is Str {
+		return [{uri: uri, mimeType: mime, text: value}]
+	}
+	if value is Bytes {
+		return [{uri: uri, mimeType: res.mimeType ?? 'application/octet-stream', blob: value.base64()}]
+	}
+	if value is Object {
+		if !isUndefined(value.contents) && value.contents is Array {
+			return value.contents
+		}
+		item := {uri: value.uri ?? uri, mimeType: value.mimeType ?? mime}
+		if !isUndefined(value.text) {
+			item.text = str(value.text)
+		}
+		if !isUndefined(value.blob) {
+			item.blob = str(value.blob)
+		}
+		if isUndefined(item.text) && isUndefined(item.blob) {
+			item.text = core.encode(value)
+		}
+		return [item]
+	}
+	return [{uri: uri, mimeType: mime, text: core.encode(value)}]
+}
+
+// prompts/get 的返回值 -> messages 数组
+func promptMessages(value) {
+	if value is Str {
+		return [{role: 'user', content: {type: 'text', text: value}}]
+	}
+	if value is Object && !isUndefined(value.messages) {
+		value = value.messages
+	}
+	assert value is Array, 'prompt 的 get 必须返回字符串、消息数组或 {messages: [...]}'
+	rv := []
+	for m in value {
+		if m is Str {
+			rv.push({role: 'user', content: {type: 'text', text: m}})
+			continue
+		}
+		assert m is Object, 'prompt 消息必须是字符串或对象'
+		content := m.content
+		if content is Str {
+			content = {type: 'text', text: content}
+		}
+		assert content is Object, 'prompt 消息的 content 必须是字符串或内容块'
+		rv.push({role: str(m.role ?? 'user'), content: content})
+	}
+	return rv
+}

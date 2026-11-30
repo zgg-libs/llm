@@ -1,0 +1,154 @@
+// mcp/http.zgg —— Streamable HTTP 传输
+//
+// 一个端点，POST 一个 JSON-RPC，回一个 JSON 或 202。
+// 2026-07-28 规范还要求校验 MCP-Protocol-Version / Mcp-Method 请求头；
+// 默认只在版本头本身是新版时校验版本一致性，strictHeaders 打开后按规范全量校验。
+//
+// 没有实现 GET 长连接（新版规范已移除）与 subscriptions/listen；
+// GET / DELETE 一律 405，符合新版对旧客户端的建议。
+
+core := import('../core')
+
+export func mount(server, httpServer, path) {
+	endpoint := str(path ?? '/mcp')
+	httpServer.route(endpoint, ctx => handle(server, ctx))
+	return httpServer
+}
+
+export func handler(server) {
+	return ctx => handle(server, ctx)
+}
+
+func handle(server, ctx) {
+	applyCors(ctx)
+	if ctx.method == 'OPTIONS' {
+		ctx.write(204, '')
+		return
+	}
+	if ctx.method != 'POST' {
+		ctx.setHeader('Allow', 'POST, OPTIONS')
+		ctx.write(405, '')
+		return
+	}
+	body := ctx.getBodyStr()
+	version := str(ctx.getHeader('MCP-Protocol-Version') ?? '').trim()
+	invalid := validate(server, ctx, body, version)
+	if invalid != nil {
+		ctx.writeJson(400, invalid)
+		return
+	}
+	resp := server.handle(body, {protocolVersion: version})
+	if resp == nil {
+		ctx.write(202)
+		return
+	}
+	// 新版规范：未知方法在 HTTP 层返回 404（JSON-RPC 里仍是 -32601）
+	status := 200
+	if version == server.modernVersion {
+		parsed := core.tryDecode(resp)
+		if parsed[0] && parsed[1] is Object {
+			err := parsed[1].error
+			if err is Object && err.code == -32601 {
+				status = 404
+			}
+		}
+	}
+	ctx.setHeader('Content-Type', 'application/json')
+	ctx.write(status, resp)
+}
+
+func applyCors(ctx) {
+	ctx.setHeader('Access-Control-Allow-Origin', '*')
+	ctx.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
+	ctx.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id, Last-Event-ID')
+}
+
+// 返回 nil 表示通过，否则返回要回给客户端的 JSON-RPC 错误对象
+func validate(server, ctx, body, version) {
+	if version == '' {
+		// 2025-06-18 之前的客户端不带版本头，按旧版处理
+		if server.strictHeaders {
+			return mismatch(body, '缺少 MCP-Protocol-Version 请求头')
+		}
+		return nil
+	}
+	if !(version in server.supportedVersions) {
+		return {
+			jsonrpc: '2.0',
+			id:      requestId(body),
+			error: {
+				code:    -32022,
+				message: 'Unsupported protocol version',
+				data:    {supported: server.supportedVersions, requested: version},
+			},
+		}
+	}
+	modern := version == server.modernVersion
+	if modern || server.strictHeaders {
+		parsed := core.tryDecode(body)
+		msg := parsed[1]
+		if parsed[0] && msg is Object {
+			params := msg.params
+			if params is Object && params._meta is Object {
+				bv := params._meta['io.modelcontextprotocol/protocolVersion']
+				if !isUndefined(bv) && str(bv) != version {
+					return mismatch(body, 'MCP-Protocol-Version 与 params._meta 的版本不一致')
+				}
+			} else if server.strictHeaders && modern {
+				return mismatch(body, '新版请求缺少 params._meta')
+			}
+			if server.strictHeaders && modern {
+				headerMethod := str(ctx.getHeader('Mcp-Method') ?? '')
+				if headerMethod == '' {
+					return mismatch(body, '缺少 Mcp-Method 请求头')
+				}
+				if str(msg.method ?? '') != headerMethod {
+					return mismatch(body, 'Mcp-Method 与请求体 method 不一致')
+				}
+				// tools/call、resources/read、prompts/get 还要带 Mcp-Name
+				if headerMethod in ['tools/call', 'resources/read', 'prompts/get'] {
+					nameHeader := str(ctx.getHeader('Mcp-Name') ?? '')
+					if nameHeader == '' {
+						return mismatch(body, '缺少 Mcp-Name 请求头')
+					}
+					expected := headerMethod == 'resources/read' ? params.uri : params.name
+					if headerValue(nameHeader) != str(expected ?? '') {
+						return mismatch(body, 'Mcp-Name 与请求体不一致')
+					}
+				}
+			}
+		} else if server.strictHeaders {
+			return mismatch(body, '请求体不是合法的 JSON-RPC')
+		}
+	}
+	return nil
+}
+
+func mismatch(body, message) {
+	return {
+		jsonrpc: '2.0',
+		id:      requestId(body),
+		error:   {code: -32020, message: 'Header mismatch: ' + str(message)},
+	}
+}
+
+// 新版规范允许非 ASCII 值用 =?base64?...?= 包装
+func headerValue(value) {
+	v := str(value)
+	if v.startsWith('=?base64?') && v.endsWith('?=') {
+		return str(Bytes.fromBase64(v.substr(9, -2)))
+	}
+	return v
+}
+
+func requestId(body) {
+	r := core.tryDecode(body)
+	if !r[0] || !(r[1] is Object) {
+		return nil
+	}
+	id := r[1].id
+	if isUndefined(id) {
+		return nil
+	}
+	return id
+}

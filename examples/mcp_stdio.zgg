@@ -1,0 +1,60 @@
+// mcp_stdio.zgg —— 把 ZGG 函数暴露成 stdio MCP 服务
+//
+// Claude Desktop / Cursor 的配置（路径换成你的 zgg 与脚本绝对路径）：
+//
+//   {
+//     "mcpServers": {
+//       "zgg-tools": {
+//         "command": "/usr/local/bin/zgg",
+//         "args": ["/absolute/path/to/llm/examples/mcp_stdio.zgg"]
+//       }
+//     }
+//   }
+//
+// 重要：stdio 模式下 stdout 是协议通道，工具里不要 println，
+// 要打日志请用 llm.mcp.log（写 stderr）。
+
+llm := import('../index')
+
+echo := llm.mcp.tool('echo', '原样返回输入文本', {
+	text: 'string',
+}, args => args.text)
+
+now := llm.mcp.tool('now', '当前日期和时间', {}, args => {
+	return @time.now().format('%Y-%m-%d %H:%M:%S')
+})
+
+// 文本统计：演示返回结构化对象，客户端会同时收到 JSON 文本
+stats := llm.mcp.tool('text_stats', '统计文本的字数、行数、单词数', {
+	text: 'string',
+}, args => {
+	text := str(args.text ?? '')
+	words := text.splitr().countIf(w => w != '')
+	return {
+		chars: len(text),
+		lines: len(text.lines()),
+		words: words,
+	}
+})
+
+readme := llm.mcp.resource('file://README.md', {
+	name:     'README.md',
+	mimeType: 'text/markdown',
+	read:     uri => str(@file.readBytes('./README.md')!),
+})
+
+review := llm.mcp.prompt('review_code', {
+	description: '让模型审查一段代码',
+	arguments:   [{name: 'code', description: '要审查的代码', required: true}],
+	get:         args => '请审查这段代码，指出问题并给出改进建议：\n\n' + args.code,
+})
+
+llm.mcp.log('zgg MCP stdio server starting')
+llm.mcp.serve({
+	name:         'zgg-tools',
+	version:      '0.2.0',
+	instructions: 'ZGG 示例工具集：echo / now / text_stats，以及 README 资源。',
+	tools:        [echo, now, stats],
+	resources:    [readme],
+	prompts:      [review],
+})

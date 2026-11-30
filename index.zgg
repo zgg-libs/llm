@@ -22,15 +22,19 @@
 //   // 4. 工具 + 自动多步
 //   agent := llm.Agent(c, {tools: [llm.tool('now', '当前时间', {}, () => @time.now().format())]})
 //   println(agent.run('现在几点？').text)
+//
+//   // 5. 把这些工具暴露成 MCP 服务（stdio，给 Claude Desktop / Cursor）
+//   llm.mcp.serve({name: 'zgg-tools', tools: [llm.tool('now', '当前时间', {}, () => @time.now().format())]})
 
 core := import('./core')
 presets := import('./presets')
+versionMod := import('./version')
 clientMod := import('./client')
 conversationMod := import('./conversation')
 agentMod := import('./agent')
 toolsMod := import('./tools')
 
-export version := '0.1.0'
+export version := versionMod.value
 
 // 类与工厂
 export Client := clientMod.Client
@@ -43,6 +47,9 @@ export schema := toolsMod.schema
 export image := core.image
 export extractJson := core.extractJson
 export usage := core.newUsage
+
+// 把 ZGG 函数暴露成 MCP 服务（stdio / Streamable HTTP）
+export mcp := import('./mcp')
 
 // 厂商预设（可直接读，也可用 register 追加）
 export providers := presets.presets
@@ -116,4 +123,6 @@ if isMain {
 	println('  llm := import(\'llm\')')
 	println('  c := llm.Client(\'deepseek\', {apiKey: @sys.env(\'DEEPSEEK_API_KEY\')})')
 	println('  println(c.ask(\'你好\'))')
+	println('')
+	println('MCP: llm.mcp.serve({name: \'zgg-tools\', tools: [...]})')
 }

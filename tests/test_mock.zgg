@@ -362,7 +362,7 @@ gemini := llm.Client('gemini', {
 // ---------------------------------------------------------------- 基础
 
 println('== 基础 ==')
-eq('版本号', llm.version, '0.1.0')
+eq('版本号', llm.version, '0.2.0')
 ok('内置 11 家厂商', len(llm.names()) == 11, llm.names())
 ok('预设里有 deepseek', !isUndefined(llm.preset('deepseek')))
 eq('默认厂商', llm.defaultProvider, 'deepseek')
@@ -621,6 +621,222 @@ eq('CRLF 分隔', crlf.join('|'), '{"y":2}|[DONE]')
 expectError('网络错误重试后报错', () => {
 	llm.Client('openai', {apiKey: 'k', baseUrl: 'http://127.0.0.1:1/v1', model: 'm', retry: 1, timeout: '2s'}).chat('x')
 }, '网络错误')
+
+// ---------------------------------------------------------------- MCP
+
+println('== MCP ==')
+
+mcpSrv := llm.mcp.Server({
+	name:         'zgg-test-mcp',
+	instructions: '测试用 MCP 服务',
+	tools: [
+		llm.mcp.tool('echo', '原样返回', {text: 'string'}, args => 'echo:' + args.text),
+		llm.mcp.tool('obj', '返回对象', {}, args => ({a: 1})),
+		llm.mcp.tool('boom', '总是失败', {}, args => {
+			assert false, '炸了'
+		}),
+		llm.mcp.tool('pic', '返回图片', {}, args => llm.mcp.image(imgPath)),
+	],
+	resources: [
+		llm.mcp.resource('mem://hello', {name: 'hello', mimeType: 'text/plain', read: uri => 'hello world'}),
+		llm.mcp.resource('mem://bin', {name: 'bin', mimeType: 'application/octet-stream', read: uri => bytes('abc')}),
+	],
+	resourceTemplates: [
+		{uriTemplate: 'mem://item/{id}', name: 'item', read: uri => 'item:' + uri.substr(11)},
+	],
+	prompts: [
+		llm.mcp.prompt('greet', {
+			description: '打招呼',
+			arguments:   [{name: 'name', description: '名字', required: true}, 'note'],
+			get:         args => '你好，' + args.name,
+		}),
+		llm.mcp.prompt('chat', {
+			get: args => [{role: 'user', content: '第一句'}, {role: 'assistant', content: {type: 'text', text: '第二句'}}],
+		}),
+	],
+})
+
+mcpInfo := mcpSrv.info()
+eq('MCP 工具数', mcpInfo.tools, 4)
+eq('MCP 资源数', mcpInfo.resources, 3)
+eq('MCP prompt 数', mcpInfo.prompts, 2)
+
+func mcpHandle(method, params) {
+	raw := mcpSrv.handle(core.encode({jsonrpc: '2.0', id: 7, method: method, params: params ?? {}}))
+	if raw == nil {
+		return nil
+	}
+	return @json.decode(raw)
+}
+
+func mcpModern(method, params) {
+	p := params ?? {}
+	p._meta = {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}
+	return mcpHandle(method, p)
+}
+
+// 旧版握手
+init := mcpHandle('initialize', {protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {name: 'test', version: '1'}})
+eq('initialize 版本', init.result.protocolVersion, '2025-06-18')
+eq('initialize 能力', init.result.capabilities.tools.listChanged, false)
+eq('initialize serverInfo', init.result.serverInfo.name, 'zgg-test-mcp')
+eq('initialize instructions', init.result.instructions, '测试用 MCP 服务')
+ok('旧版没有 resultType', isUndefined(init.result.resultType))
+
+eq('不认识的版本回落到默认', mcpHandle('initialize', {protocolVersion: '1999-01-01'}).result.protocolVersion, '2025-06-18')
+
+// 新版发现
+disc := mcpModern('server/discover', {})
+eq('discover 有 2026-07-28', disc.result.supportedVersions[0], '2026-07-28')
+eq('discover resultType', disc.result.resultType, 'complete')
+eq('discover serverInfo', disc.result._meta['io.modelcontextprotocol/serverInfo'].name, 'zgg-test-mcp')
+eq('discover 能力', disc.result.capabilities.tools.listChanged, false)
+
+// 工具
+tl := mcpModern('tools/list', {})
+eq('tools/list 数量', len(tl.result.tools), 4)
+eq('tools/list resultType', tl.result.resultType, 'complete')
+eq('工具名', tl.result.tools[0].name, 'echo')
+eq('工具必填参数', tl.result.tools[0].inputSchema.required[0], 'text')
+eq('工具 _meta', tl.result._meta['io.modelcontextprotocol/serverInfo'].name, 'zgg-test-mcp')
+
+tc := mcpModern('tools/call', {name: 'echo', arguments: {text: 'hi'}})
+eq('工具文本', tc.result.content[0].text, 'echo:hi')
+eq('工具 resultType', tc.result.resultType, 'complete')
+ok('工具成功无 isError', isUndefined(tc.result.isError))
+
+eq('未知工具', mcpModern('tools/call', {name: 'nope'}).error.code, -32602)
+eq('工具参数非对象', mcpModern('tools/call', {name: 'echo', arguments: 'x'}).error.code, -32602)
+
+boom := mcpModern('tools/call', {name: 'boom', arguments: {}})
+eq('工具异常 isError', boom.result.isError, true)
+contains('工具异常文本', boom.result.content[0].text, '炸了')
+
+objTool := mcpModern('tools/call', {name: 'obj', arguments: {}})
+eq('对象结果转 JSON', @json.decode(objTool.result.content[0].text).a, 1)
+
+pic := mcpModern('tools/call', {name: 'pic', arguments: {}})
+eq('图片内容类型', pic.result.content[0].type, 'image')
+eq('图片 base64', pic.result.content[0].data, bytes('PNG-FAKE-DATA').base64())
+eq('图片 mime', pic.result.content[0].mimeType, 'image/png')
+
+// 资源
+rl := mcpModern('resources/list', {})
+eq('资源数量', len(rl.result.resources), 2)
+eq('资源读取', mcpModern('resources/read', {uri: 'mem://hello'}).result.contents[0].text, 'hello world')
+eq('二进制资源', mcpModern('resources/read', {uri: 'mem://bin'}).result.contents[0].blob, bytes('abc').base64())
+eq('新版资源不存在', mcpModern('resources/read', {uri: 'mem://nope'}).error.code, -32602)
+eq('旧版资源不存在', mcpHandle('resources/read', {uri: 'mem://nope'}).error.code, -32002)
+eq('模板列表', mcpModern('resources/templates/list', {}).result.resourceTemplates[0].uriTemplate, 'mem://item/{id}')
+eq('模板读取', mcpModern('resources/read', {uri: 'mem://item/42'}).result.contents[0].text, 'item:42')
+
+// prompts
+pl := mcpModern('prompts/list', {})
+eq('prompt 数量', len(pl.result.prompts), 2)
+eq('prompt 参数必填', pl.result.prompts[0].arguments[0].required, true)
+eq('prompt 参数可选', pl.result.prompts[0].arguments[1].required, false)
+eq('prompt 取文本', mcpModern('prompts/get', {name: 'greet', arguments: {name: 'ZGG'}}).result.messages[0].content.text, '你好，ZGG')
+eq('prompt 缺参数', mcpModern('prompts/get', {name: 'greet', arguments: {}}).error.code, -32602)
+promptChat := mcpModern('prompts/get', {name: 'chat'})
+eq('prompt 多消息', len(promptChat.result.messages), 2)
+eq('prompt 消息角色', promptChat.result.messages[1].role, 'assistant')
+
+// 基础协议
+eq('ping', @json.encode(mcpHandle('ping', {})).trim().indexOf('result') >= 0, true)
+eq('未知方法', mcpHandle('no/such', {}).error.code, -32601)
+eq('解析错误', @json.decode(mcpSrv.handle('{oops')).error.code, -32700)
+ok('通知不回复', core.isNil(mcpSrv.handle('{"jsonrpc":"2.0","method":"notifications/initialized"}')))
+
+batchRaw := mcpSrv.handle(core.encode([
+	{jsonrpc: '2.0', id: 1, method: 'ping', params: {}},
+	{jsonrpc: '2.0', id: 2, method: 'no/such', params: {}},
+]))
+eq('批量响应条数', len(@json.decode(batchRaw)), 2)
+
+// ---------------------------------------------------------------- MCP HTTP
+
+mcpHttp := @http.createServer()
+mcpSrv.mount(mcpHttp, '/mcp')
+@concurrent.start(() => mcpHttp.serve('127.0.0.1:18989'))
+@time.sleep('300ms')
+
+mcpUrl := 'http://127.0.0.1:18989/mcp'
+
+func mcpPost(body, headers) {
+	req := @http.Request('POST', mcpUrl)
+	for k, v in headers ?? {} {
+		req.header(k, v)
+	}
+	req.data(bytes(@json.encode(body)))
+	return req.call()
+}
+
+plainMcp := mcpPost({jsonrpc: '2.0', id: 1, method: 'tools/list', params: {}}, {})
+eq('HTTP 状态', plainMcp.statusCode, 200)
+plainBody := @json.decode(plainMcp.text())
+ok('HTTP 旧版无 resultType', isUndefined(plainBody.result.resultType))
+
+modernMcp := mcpPost(
+	{jsonrpc: '2.0', id: 2, method: 'tools/list', params: {_meta: {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}}},
+	{'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/list'},
+)
+eq('HTTP 新版 resultType', @json.decode(modernMcp.text()).result.resultType, 'complete')
+
+notifyMcp := mcpPost({jsonrpc: '2.0', method: 'notifications/initialized'}, {'MCP-Protocol-Version': '2026-07-28'})
+eq('HTTP 通知 202', notifyMcp.statusCode, 202)
+
+badVer := mcpPost({jsonrpc: '2.0', id: 3, method: 'ping', params: {}}, {'MCP-Protocol-Version': '1999-01-01'})
+eq('HTTP 版本不支持', badVer.statusCode, 400)
+eq('HTTP 版本错误码', @json.decode(badVer.text()).error.code, -32022)
+
+mismatchMcp := mcpPost(
+	{jsonrpc: '2.0', id: 4, method: 'ping', params: {_meta: {'io.modelcontextprotocol/protocolVersion': '2025-06-18'}}},
+	{'MCP-Protocol-Version': '2026-07-28'},
+)
+eq('HTTP 版本头不一致', mismatchMcp.statusCode, 400)
+eq('HTTP 版本头错误码', @json.decode(mismatchMcp.text()).error.code, -32020)
+
+unknownMcp := mcpPost(
+	{jsonrpc: '2.0', id: 5, method: 'no/such', params: {_meta: {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}}},
+	{'MCP-Protocol-Version': '2026-07-28'},
+)
+eq('HTTP 未知方法 404', unknownMcp.statusCode, 404)
+
+getMcp := @http.Request('GET', mcpUrl)
+eq('HTTP GET 405', getMcp.call().statusCode, 405)
+
+// strictHeaders
+strictSrv := llm.mcp.Server({name: 'strict', strictHeaders: true, tools: [llm.mcp.tool('echo', '回显', {text: 'string'}, args => args.text)]})
+strictHttp := @http.createServer()
+strictSrv.mount(strictHttp, '/mcp')
+@concurrent.start(() => strictHttp.serve('127.0.0.1:18988'))
+@time.sleep('300ms')
+
+func strictPost(body, headers) {
+	req := @http.Request('POST', 'http://127.0.0.1:18988/mcp')
+	for k, v in headers ?? {} {
+		req.header(k, v)
+	}
+	req.data(bytes(@json.encode(body)))
+	return req.call()
+}
+
+strictReq := strictPost({jsonrpc: '2.0', id: 1, method: 'tools/list', params: {}}, {})
+eq('严格模式缺版本头', strictReq.statusCode, 400)
+eq('严格模式错误码', @json.decode(strictReq.text()).error.code, -32020)
+
+strictBad := strictPost(
+	{jsonrpc: '2.0', id: 2, method: 'tools/call', params: {name: 'echo', arguments: {text: 'x'}, _meta: {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}}},
+	{'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call'},
+)
+eq('严格模式缺 Mcp-Name', strictBad.statusCode, 400)
+
+strictOk := strictPost(
+	{jsonrpc: '2.0', id: 3, method: 'tools/call', params: {name: 'echo', arguments: {text: 'hi'}, _meta: {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}}},
+	{'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': 'echo'},
+)
+eq('严格模式完整头', strictOk.statusCode, 200)
+eq('严格模式工具结果', @json.decode(strictOk.text()).result.content[0].text, 'hi')
 
 // ---------------------------------------------------------------- 汇总
 

@@ -27,6 +27,7 @@ c.stream('写一首关于秋天的短诗', {onDelta: t => printf('%s', t)})
 | 结构化输出 | `c.json()` 直接得到 ZGG 对象，容忍 ```json 围栏与前后解释 |
 | 多模态 | `llm.image()` 支持本地图片（base64）与图片 URL |
 | 并发批量 | `llm.batch()` 按输入顺序返回，单项失败不影响整批 |
+| MCP 服务 | 把 `llm.tool()` / 资源 / 提示词暴露成 stdio 或 Streamable HTTP 的 MCP 服务 |
 | 健壮性 | 超时、指数退避重试、429/5xx 判定、带响应体的错误消息 |
 | 可扩展 | `llm.register()` 注册新厂商预设，或直接传配置对象 |
 
@@ -381,6 +382,128 @@ for r in results {
 
 结果按输入顺序返回，单项失败只体现在 `{ok: false, error}` 里，不会中断整批。
 
+## 暴露 MCP 服务
+
+把同一批 `llm.tool()` 直接变成 MCP 工具，Claude Desktop、Cursor 以及其他 MCP 客户端都能调用。
+底层是 JSON-RPC 2.0，支持 stdio 与 Streamable HTTP 两种传输。
+
+### stdio：给桌面客户端用
+
+```zgg
+// mcp_server.zgg
+llm := import('llm')
+
+now := llm.mcp.tool('now', '当前时间', {}, args => @time.now().format('%Y-%m-%d %H:%M:%S'))
+
+llm.mcp.serve({
+    name:         'zgg-tools',
+    instructions: 'ZGG 提供的小工具',
+    tools:        [now],
+})
+```
+
+Claude Desktop 的配置（换成绝对路径）：
+
+```json
+{
+  "mcpServers": {
+    "zgg-tools": {
+      "command": "/usr/local/bin/zgg",
+      "args": ["/abs/path/mcp_server.zgg"]
+    }
+  }
+}
+```
+
+> stdio 模式下 **stdout 是协议通道**：脚本和工具里不要 `println` / `log.info`，
+> 日志请用 `llm.mcp.log()`（写 stderr）。
+
+### Streamable HTTP
+
+```zgg
+now := llm.mcp.tool('now', '当前时间', {}, args => @time.now().format('%Y-%m-%d %H:%M:%S'))
+server := llm.mcp.Server({name: 'zgg-http-mcp', tools: [now]})
+
+http := @http.createServer()
+server.mount(http, '/mcp')          // 只想自己写路由时用 server.httpHandler()
+http.serve('127.0.0.1:8077')
+```
+
+```bash
+curl -s http://127.0.0.1:8077/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}'
+```
+
+- 请求 → `200` + JSON-RPC 响应；通知 → `202` 空 body；`GET` / `DELETE` → `405`。
+- 带 `MCP-Protocol-Version` 时会校验版本：未知版本 → `400` + `UnsupportedProtocolVersionError (-32022)`；
+  头与 body `_meta` 不一致 → `400` + `HeaderMismatch (-32020)`。
+- `strictHeaders: true` 时按 2026-07-28 规范强制校验 `Mcp-Method` / `Mcp-Name` 头（只服务新版客户端）。
+
+### 资源与提示词
+
+```zgg
+server := llm.mcp.Server({
+    tools: [now],
+    resources: [
+        llm.mcp.resource('file://README.md', {
+            name:     'README.md',
+            mimeType: 'text/markdown',
+            read:     uri => str(@file.readBytes('./README.md')!),
+        }),
+    ],
+    resourceTemplates: [
+        {uriTemplate: 'mem://item/{id}', name: 'item', read: uri => 'item: ' + uri.substr(11)},
+    ],
+    prompts: [
+        llm.mcp.prompt('review', {
+            description: '代码审查',
+            arguments:   [{name: 'code', required: true}],
+            get:         args => '请审查这段代码：\n\n' + args.code,
+        }),
+    ],
+})
+```
+
+| Server options | 说明 |
+|---|---|
+| `name` / `version` / `title` | `serverInfo` 里的身份信息 |
+| `instructions` | 给模型的自然语言使用说明 |
+| `tools` | `llm.mcp.tool()` 或 `llm.tool()` 的结果 |
+| `resources` / `resourceTemplates` | 固定 URI 资源与 URI 模板资源 |
+| `prompts` | 提示词模板，`get(args)` 返回字符串或消息数组 |
+| `strictHeaders` | 是否严格校验新版 HTTP 请求头 |
+| `supportedVersions` / `modernVersion` | 覆盖默认的协议版本表 |
+
+### 工具返回值
+
+| handler 返回 | MCP content |
+|---|---|
+| `Str` | 一段 `text` |
+| 数字 / 对象 / 数组 | JSON 序列化后的 `text` |
+| `llm.mcp.image('./a.png')` | `image` 内容块（base64） |
+| `{content: [...], isError: true}` | 原样透传，可直接返回多内容块 |
+| `{structuredContent: {...}}` | 结构化内容 + JSON 文本兜底 |
+| 抛异常 | `isError: true`，错误信息交回模型自行纠正 |
+
+### 协议版本
+
+同一个服务同时支持两代 MCP：
+
+| 客户端行为 | 服务端响应 |
+|---|---|
+| 发 `initialize` 握手（2024-11-05 ~ 2025-11-25） | 旧版握手：`protocolVersion` / `capabilities` / `serverInfo`，支持 `ping`、`logging/setLevel` |
+| 直接发 `server/discover` 或带 `_meta` 的请求（2026-07-28） | 无状态响应：结果带 `resultType: "complete"` 与 `_meta` 里的 `serverInfo` |
+
+### 安全与边界
+
+- 默认只监听 localhost；对外暴露前请加鉴权、限流和 TLS。
+- MCP 端点本身没有认证机制；需要时在路由前自行校验 token。
+- 没有实现 `subscriptions/listen`（列表变更推送）、MRTR（sampling / elicitation / roots）以及已废弃的 HTTP+SSE 传输。
+- 工具里读文件、发请求请自行加白名单，不要把任意路径/URL 直接暴露给模型。
+
 ## 自定义厂商 / 网关
 
 ```zgg
@@ -450,13 +573,18 @@ c.ask('你好') ?? {
 
 ```text
 llm/
-├── index.zgg              统一入口：Client / Agent / Conversation / 便捷函数
+├── index.zgg              统一入口：Client / Agent / Conversation / mcp / 便捷函数
 ├── client.zgg             客户端：参数归一化、HTTP、重试、流式消费
 ├── core.zgg               公共逻辑：消息/图片归一化、SSE、JSON 提取、用量
 ├── presets.zgg            11 家厂商预设
 ├── tools.zgg              工具定义与 JSON Schema 简写
 ├── agent.zgg              工具自动多步循环
 ├── conversation.zgg       多轮上下文
+├── version.zgg            版本号唯一来源
+├── mcp/
+│   ├── index.zgg          MCP Server：JSON-RPC、tools/resources/prompts、双协议
+│   ├── stdio.zgg          stdio 传输（字节安全逐行读取）
+│   └── http.zgg           Streamable HTTP 传输（版本头校验）
 ├── providers/
 │   ├── openai.zgg         OpenAI Chat Completions 协议（兼容一大片）
 │   ├── anthropic.zgg      Anthropic Messages 协议
@@ -468,13 +596,15 @@ llm/
 
 ## 示例
 
-`examples/` 下有三个可直接运行的脚本（把 `examples/xxx.zgg` 里的 `../index` 换成 `llm` 即可在项目中使用）：
+`examples/` 下有几个可直接运行的脚本（把 `examples/xxx.zgg` 里的 `../index` 换成 `llm` 即可在项目中使用）：
 
 | 文件 | 内容 |
 |---|---|
 | `examples/chat.zgg` | 一问一答、多轮对话、结构化输出 |
 | `examples/stream.zgg` | 流式打印 + 用量/耗时统计 |
 | `examples/agent.zgg` | 三个工具 + Agent 自动多步调用 |
+| `examples/mcp_stdio.zgg` | stdio MCP 服务（Claude Desktop / Cursor） |
+| `examples/mcp_http.zgg` | Streamable HTTP MCP 服务 + curl 用法 |
 
 ```bash
 export DEEPSEEK_API_KEY=sk-xxx
@@ -488,10 +618,10 @@ cd llm
 zgg tests/test_mock.zgg
 ```
 
-测试会在本机起一个假模型服务，把三家协议的对话、流式、工具调用、重试、JSON、图片、向量、多轮、批量全部跑一遍，不需要真实 API Key：
+测试会在本机起假模型服务与假 MCP 端点，把三家厂商协议的对话、流式、工具调用、重试、JSON、图片、向量、多轮、批量和 MCP 的双版本协议一起跑一遍，不需要真实 API Key：
 
 ```text
-通过 123，失败 0
+通过 186，失败 0
 ```
 
 ## 已知限制

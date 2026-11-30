@@ -1,0 +1,76 @@
+// mcp/stdio.zgg —— stdio 传输
+//
+// 协议：stdin 一行一个 JSON-RPC，stdout 一行一个响应；通知不回复。
+//
+// 两个坑：
+//   1. ZGG 内置的 input() 每次调用都新建 bufio.Scanner，会把后面的行读进
+//      自己的缓冲区然后丢掉，所以不能用它做逐行协议。
+//   2. os.Stdin.Read 按字节返回，chunk 边界可能切断一个 UTF-8 汉字；
+//      这里和 SSE 一样用十六进制累积，凑满一行再解码。
+//
+// 另外：stdio 模式下 stdout 只能有协议内容，日志一律走 mcp.log（stderr）。
+
+core := import('../core')
+gos := import('gostd/os')
+
+BUF_SIZE := 64 * 1024
+
+export func serve(server) {
+	state := {
+		buf:     bytes(' ' * BUF_SIZE),
+		pending: '',
+		eof:     false,
+	}
+	while true {
+		line := readLine(state)
+		if isUndefined(line) {
+			return
+		}
+		if line.endsWith('\r') {
+			line = line.substr(0, -1)
+		}
+		if line.trim() == '' {
+			continue
+		}
+		resp := nil
+		try {
+			resp = server.handle(line)
+		} catch (e) {
+			writeStderr('handle error: ' + e.message)
+			resp = core.encode({jsonrpc: '2.0', id: nil, error: {code: -32603, message: e.message}})
+		}
+		if resp != nil {
+			println(resp)
+		}
+	}
+}
+
+// 返回下一行（不含 \n）；EOF 且无残留时返回 undefined
+func readLine(state) {
+	while true {
+		p := core.findHex(state.pending, '0a')
+		if p >= 0 {
+			line := str(Bytes.fromHex(state.pending.substr(0, p)))
+			state.pending = state.pending.substr(p + 2)
+			return line
+		}
+		if state.eof {
+			if state.pending != '' {
+				line := str(Bytes.fromHex(state.pending))
+				state.pending = ''
+				return line
+			}
+			return undefined
+		}
+		n := int(str(gos.Stdin.Read(state.buf)[0]))
+		if n <= 0 {
+			state.eof = true
+		} else {
+			state.pending += state.buf.slice(0, n).hex()
+		}
+	}
+}
+
+func writeStderr(text) {
+	gos.Stderr.WriteString('[mcp] ' + str(text ?? '') + '\n')
+}

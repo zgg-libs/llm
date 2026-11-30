@@ -44,6 +44,9 @@ index.zgg          对外 API：类、一次性函数、注册表
   ├── agent.zgg          工具循环（依赖 client 的 chat）
   ├── conversation.zgg   历史管理（依赖 client 的 chat/stream）
   ├── tools.zgg          工具声明 → JSON Schema
+  ├── mcp/index.zgg      MCP 协议层：JSON-RPC、tools/resources/prompts、双代协议
+  │     ├── mcp/stdio.zgg   stdio 传输
+  │     └── mcp/http.zgg    Streamable HTTP 传输
   └── core.zgg           公共纯函数：消息、图片、SSE、JSON、用量、重试判定
 ```
 
@@ -155,7 +158,67 @@ c.ask('你好') ?? {
 - 工具结果超过 `maxToolResult`（默认 8000 字符）会截断后再回填给模型，避免撑爆上下文。
 - 工具执行异常不会中断 Agent：错误文本作为工具结果交回模型，让它自行纠正。
 
-## 9. 如何新增一家厂商
+## 9. MCP 服务
+
+`mcp/` 把同一批 `llm.tool()`、资源、提示词暴露给外部 MCP 客户端（Claude Desktop、Cursor 等）。
+分层和 LLM 调用完全对称：协议层不关心字节怎么走，传输层不关心 JSON 是什么意思。
+
+| 文件 | 职责 |
+|---|---|
+| `mcp/index.zgg` | `Server` 类：JSON-RPC 分发、initialize/discover、tools/resources/prompts、结果转换 |
+| `mcp/stdio.zgg` | stdin 逐行读 JSON-RPC，stdout 逐行写响应 |
+| `mcp/http.zgg` | Streamable HTTP：一次 POST 一个 JSON-RPC，校验版本头，处理 202/404/405 |
+
+### 双代协议
+
+MCP 在 2026-07-28 改成了无状态协议，和之前的 `initialize` 握手不兼容。服务端按请求自动判断：
+
+```text
+method == 'initialize'                    -> 旧版语义
+method == 'server/discover'               -> 新版语义
+params._meta 带 protocolVersion           -> 新版语义
+HTTP 版本头 == 2026-07-28                  -> 新版语义
+其他                                       -> 旧版语义（兼容 2024-11-05 ~ 2025-11-25）
+```
+
+新版结果统一加 `resultType: "complete"` 和 `_meta["io.modelcontextprotocol/serverInfo"]`；
+旧版保持 `protocolVersion` / `capabilities` / `serverInfo` 的老结构。这样同一个进程
+既能被老客户端 `initialize`，也能被新客户端 `server/discover` + 无状态调用。
+
+### stdio 的两个坑
+
+1. ZGG 内置 `input()` 每次新建 `bufio.Scanner`，会预读并丢弃后续行，不能用于逐行协议；
+   这里改用 `os.Stdin.Read` + 自己的行缓冲。
+2. `os.Stdin.Read` 的 chunk 边界可能切断 UTF-8 汉字，所以和 SSE 一样先累积十六进制、
+   凑满一行再 `Bytes.fromHex` 解码。
+
+另外 stdout 是协议通道，`mcp.log` 固定写 stderr；工具里误用 `println` 会破坏协议，
+这一点在 README 里单独警告。
+
+### HTTP 校验
+
+`mcp/http.zgg` 按 2026-07-28 的传输规范处理：
+
+| 场景 | 响应 |
+|---|---|
+| 普通请求 | `200` + JSON-RPC |
+| 通知 | `202` 空 body |
+| `GET` / `DELETE` | `405` |
+| 未知协议版本 | `400` + `-32022 UnsupportedProtocolVersionError` |
+| 版本头与 `_meta` 不一致 | `400` + `-32020 HeaderMismatch` |
+| 新版未知方法 | `404` + `-32601` |
+
+`strictHeaders: true` 时额外强制 `Mcp-Method` 头与请求体 `method` 一致。
+没实现 `subscriptions/listen`、MRTR、sampling/elicitation 与旧版 HTTP+SSE 传输，
+这些在 README 的「安全与边界」里写明。
+
+### 结果转换
+
+工具/资源/prompt 的返回值统一在 `mcp/index.zgg` 的 `toolResult` / `resourceContents` /
+`promptMessages` 里转成 MCP 内容块，业务代码只写普通 ZGG 值。`llm.mcp.image()` 负责把
+本地图片或 http 图片转成 MCP 的 base64 image 块。
+
+## 10. 如何新增一家厂商
 
 1. 若它兼容 OpenAI Chat Completions：只在 `presets.zgg` 里加一条预设
    （`adapter: 'openai'`、`baseUrl`、`model`、`envKeys`），无需改代码。
@@ -166,8 +229,8 @@ c.ask('你好') ?? {
    - 在 `client.zgg` 的 `adapters` 表里注册工厂函数。
 3. 在 `tests/test_mock.zgg` 里加一个假路由和一组断言，跑 `zgg tests/test_mock.zgg`。
 
-## 10. 版本与演进
+## 11. 版本与演进
 
-- 当前 `0.1.0`，对外 API 以 `index.zgg` 的导出为准。
+- 当前 `0.2.0`，对外 API 以 `index.zgg` 的导出为准。
 - 适配器协议是内部接口，允许在不破坏 `Client` 的前提下调整。
 - 厂商默认模型名会过时，改动 `presets.zgg` 即可，不需要发版说明。
