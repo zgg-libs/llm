@@ -1,0 +1,102 @@
+// conversation.zgg —— 保留上下文的多轮对话
+//
+//   conv := llm.Conversation(c, {system: '你是 ZGG 专家'})
+//   println(conv.ask('ZGG 是什么？'))
+//   println(conv.ask('它和 Go 什么关系？'))   // 自动带上上一轮
+//   conv.reset()                              // 只保留 system
+//
+// 历史超过 maxMessages 时从最早的整轮开始丢，保证上下文以 user 消息开头。
+
+core := import('./core')
+
+export class Conversation {
+
+	__init__(client, options) {
+		options = options ?? {}
+		this.client = client
+		this.system = str(options.system ?? '')
+		this.maxMessages = options.maxMessages ?? 40
+		this.params = options.params ?? {}
+		this._messages = []
+		for m in options.messages ?? [] {
+			this._messages.push(m)
+		}
+	}
+
+	// 只返回文本
+	ask(text, params) {
+		return this.chat(text, params).text
+	}
+
+	// 返回完整结果，并把这一轮问答写进历史
+	chat(text, params) {
+		this._messages.push({role: 'user', content: text})
+		r := nil
+		try {
+			r = this.client.chat(this._payload(), {...this.params, ...(params ?? {})})
+		} catch (e) {
+			// 失败时回滚这一条 user 消息，避免历史里留下没有回复的提问
+			this._messages = this._messages.slice(0, -1)
+			assert false, e.message
+		}
+		this._messages.push({role: 'assistant', content: r.text})
+		this._trim()
+		return r
+	}
+
+	// 流式，params 里可用 onDelta
+	stream(text, params) {
+		this._messages.push({role: 'user', content: text})
+		r := nil
+		try {
+			r = this.client.stream(this._payload(), {...this.params, ...(params ?? {})})
+		} catch (e) {
+			this._messages = this._messages.slice(0, -1)
+			assert false, e.message
+		}
+		this._messages.push({role: 'assistant', content: r.text})
+		this._trim()
+		return r
+	}
+
+	// 手动追加一条消息（role: 'user' / 'assistant'）
+	add(role, content) {
+		this._messages.push({role: str(role), content: content})
+		return this
+	}
+
+	setSystem(text) {
+		this.system = str(text ?? '')
+		return this
+	}
+
+	messages() {
+		return this._messages.map(m => ({
+			role:    m.role,
+			content: core.contentText(m.content),
+		}))
+	}
+
+	// 清空历史，只保留 system
+	reset() {
+		this._messages = []
+		return this
+	}
+
+	_payload() {
+		if this.system != '' {
+			return [{role: 'system', content: this.system}] + this._messages
+		}
+		return this._messages.slice(0)
+	}
+
+	_trim() {
+		over := len(this._messages) - this.maxMessages
+		if over > 0 {
+			this._messages = this._messages.slice(over)
+		}
+		while len(this._messages) > 0 && this._messages[0].role != 'user' {
+			this._messages = this._messages.slice(1)
+		}
+	}
+}

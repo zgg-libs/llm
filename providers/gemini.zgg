@@ -1,0 +1,399 @@
+// providers/gemini.zgg —— Google Gemini generateContent 协议
+//
+// 与 OpenAI 的差异：
+//   - 路径里带模型名：/models/{model}:generateContent，流式是 :streamGenerateContent?alt=sse
+//   - 鉴权走 query 参数 ?key=...
+//   - 消息叫 contents，角色只有 user / model
+//   - system 是顶层 systemInstruction
+//   - 参数塞在 generationConfig 里
+//   - 工具调用是 parts 里的 functionCall / functionResponse
+
+core := import('../core')
+
+// Gemini 的 Schema 用大写的类型枚举（OBJECT / STRING / ...），
+// 这里把通用的 JSON Schema 转成 Gemini 能接受的形态，顺带丢掉它不认识的字段。
+SCHEMA_KEYS := [
+	'format', 'description', 'nullable', 'enum', 'required', 'example',
+	'anyOf', 'minimum', 'maximum', 'minItems', 'maxItems',
+	'minLength', 'maxLength', 'pattern', 'default', 'propertyOrdering',
+]
+
+func upperType(t) {
+	return when str(t ?? '').lower() {
+		'object'  -> 'OBJECT'
+		'array'   -> 'ARRAY'
+		'string'  -> 'STRING'
+		'number'  -> 'NUMBER'
+		'integer' -> 'INTEGER'
+		'boolean' -> 'BOOLEAN'
+		else      -> str(t ?? '')
+	}
+}
+
+func toGeminiSchema(s) {
+	if !(s is Object) {
+		return s
+	}
+	rv := {}
+	if !core.isNil(s.type) {
+		rv.type = upperType(s.type)
+	}
+	for k in SCHEMA_KEYS {
+		if !isUndefined(s[k]) {
+			rv[k] = s[k]
+		}
+	}
+	if s.properties is Object {
+		props := {}
+		for k, v in s.properties {
+			props[k] = toGeminiSchema(v)
+		}
+		rv.properties = props
+	}
+	if s.items is Object {
+		rv.items = toGeminiSchema(s.items)
+	}
+	return rv
+}
+
+export func newAdapter(spec) {
+
+	preset := spec.preset ?? {}
+
+	headers := () => {
+		rv := {'Content-Type': 'application/json'}
+		for k, v in spec.headers ?? {} {
+			rv[k] = str(v)
+		}
+		return rv
+	}
+
+	// ---------------------------------------------------------- 编码
+
+	encodeContent := content => {
+		if content is Str || core.isNil(content) {
+			return [{text: content ?? ''}]
+		}
+		parts := []
+		for p in content {
+			if p is Str {
+				parts.push({text: p})
+			} else if p.type == 'text' {
+				parts.push({text: str(p.text ?? '')})
+			} else if p.type == 'image' {
+				if core.isNil(p.url) {
+					parts.push({
+						inlineData: {
+							mimeType: p.mime ?? 'image/png',
+							data:     p.base64 ?? '',
+						},
+					})
+				} else {
+					parts.push({
+						fileData: {
+							mimeType: p.mime ?? 'image/png',
+							fileUri:  p.url,
+						},
+					})
+				}
+			} else {
+				parts.push(p)
+			}
+		}
+		return parts
+	}
+
+	// 工具返回值在 Gemini 里必须是对象，字符串会尝试按 JSON 解析
+	toolResponse := content => {
+		if content is Object {
+			return content
+		}
+		r := core.tryDecode(str(content ?? ''))
+		if r[0] && r[1] is Object {
+			return r[1]
+		}
+		return {result: str(content ?? '')}
+	}
+
+	encodeMessages := messages => {
+		rv := []
+		pendingParts := nil
+		for m in messages {
+			if m.role == 'tool' {
+				// 同一轮的多个工具结果必须放在同一个 user turn 里
+				if pendingParts == nil {
+					pendingParts = []
+					rv.push({role: 'user', parts: pendingParts})
+				}
+				pendingParts.push({
+					functionResponse: {
+						name:     str(m.name ?? ''),
+						response: toolResponse(m.content),
+					},
+				})
+				continue
+			}
+			pendingParts = nil
+			role := m.role == 'assistant' ? 'model' : 'user'
+			parts := []
+			calls := m.toolCalls ?? m.tool_calls
+			if !core.isNil(calls) {
+				text := core.contentText(m.content)
+				if text != '' {
+					parts.push({text: text})
+				}
+				for c in calls {
+					parts.push({
+						functionCall: {
+							name: str(c.name ?? ''),
+							args: c.arguments ?? {},
+						},
+					})
+				}
+			} else {
+				parts = encodeContent(m.content)
+			}
+			rv.push({role: role, parts: parts})
+		}
+		return rv
+	}
+
+	encodeTools := tools => [{
+		functionDeclarations: tools.map(t => {
+			rv := {
+				name:        t.name,
+				description: t.description ?? '',
+				parameters:  toGeminiSchema(t.parameters ?? {type: 'object', properties: {}}),
+			}
+			return rv
+		}),
+	}]
+
+	encodeToolConfig := choice => {
+		mode := 'AUTO'
+		if choice is Str {
+			if choice == 'none' {
+				mode = 'NONE'
+			} else if choice == 'any' || choice == 'required' {
+				mode = 'ANY'
+			}
+		}
+		return {functionCallingConfig: {mode: mode}}
+	}
+
+	parseArguments := s => {
+		if core.isNil(s) {
+			return {}
+		}
+		if s is Object {
+			return s
+		}
+		r := core.tryDecode(str(s))
+		if r[0] && r[1] is Object {
+			return r[1]
+		}
+		return {}
+	}
+
+	usageOf := um => {
+		if core.isNil(um) {
+			return core.newUsage()
+		}
+		p := um.promptTokenCount ?? 0
+		c := um.candidatesTokenCount ?? 0
+		return {
+			promptTokens:     p,
+			completionTokens: c,
+			totalTokens:      um.totalTokenCount ?? p + c,
+		}
+	}
+
+	modelPath := model => {
+		m := str(model ?? '').trim()
+		while m.startsWith('models/') {
+			m = m.substr(7)
+		}
+		return m
+	}
+
+	baseUrlOf := (model, method, stream) => {
+		url := core.joinUrl(spec.baseUrl, '/models/${modelPath(model)}:${method}')
+		url += '?key=' + @url.encodeURIComponent(str(spec.apiKey ?? ''))
+		if stream {
+			url += '&alt=sse'
+		}
+		return url
+	}
+
+	return {
+		name: 'gemini',
+
+		chatRequest: (req, stream) => {
+			body := {
+				contents: encodeMessages(req.messages),
+			}
+			if str(req.system ?? '').trim() != '' {
+				body.systemInstruction = {parts: [{text: req.system}]}
+			}
+			cfg := {}
+			if !core.isNil(req.temperature) {
+				cfg.temperature = req.temperature
+			}
+			if !core.isNil(req.topP) {
+				cfg.topP = req.topP
+			}
+			if !core.isNil(req.maxTokens) {
+				cfg.maxOutputTokens = req.maxTokens
+			}
+			if !core.isNil(req.stop) {
+				cfg.stopSequences = req.stop is Str ? [req.stop] : req.stop
+			}
+			if !core.isNil(req.seed) {
+				cfg.seed = req.seed
+			}
+			if !core.isNil(req.json) && req.json != false {
+				cfg.responseMimeType = 'application/json'
+				if req.json is Object {
+					cfg.responseSchema = toGeminiSchema(req.json.schema ?? req.json)
+				}
+			}
+			body.generationConfig = cfg
+			if len(req.tools ?? []) > 0 {
+				body.tools = encodeTools(req.tools)
+				body.toolConfig = encodeToolConfig(req.toolChoice)
+			}
+			if req.extra is Object {
+				body = {...body, ...req.extra}
+			}
+			method := stream ? 'streamGenerateContent' : 'generateContent'
+			return {
+				url:     baseUrlOf(req.model, method, stream),
+				headers: headers(),
+				body:    body,
+				model:   req.model,
+				stream:  stream,
+			}
+		},
+
+		chatParse: text => {
+			body := core.decodeJson(text)
+			cands := body.candidates ?? []
+			assert len(cands) > 0, '响应中没有 candidates（可能被安全策略拦截）: ${core.clip(text, 400)}'
+			cand := cands[0]
+			texts := []
+			calls := []
+			for p in (cand.content ?? {}).parts ?? [] {
+				if !core.isNil(p.text) {
+					texts.push(str(p.text))
+				}
+				if !core.isNil(p.functionCall) {
+					fc := p.functionCall
+					calls.push({
+						id:           str(fc.id ?? ''),
+						name:         str(fc.name ?? ''),
+						arguments:    parseArguments(fc.args),
+						rawArguments: core.encode(fc.args ?? {}),
+					})
+				}
+			}
+			return {
+				text:         texts.join(''),
+				reasoning:    '',
+				toolCalls:    calls,
+				finishReason: str(cand.finishReason ?? ''),
+				usage:        usageOf(body.usageMetadata),
+				model:        str(body.modelVersion ?? ''),
+				raw:          body,
+			}
+		},
+
+		newStreamState: () => {
+			return {
+				text:         '',
+				reasoning:    '',
+				toolCalls:    [],
+				usage:        core.newUsage(),
+				finishReason: '',
+				model:        '',
+			}
+		},
+
+		streamEvent: (state, ev, params) => {
+			if core.isNil(ev.data) || ev.data == '' {
+				return
+			}
+			r := core.tryDecode(ev.data)
+			if !r[0] {
+				return
+			}
+			chunk := r[1]
+			if !core.isNil(chunk.usageMetadata) {
+				state.usage = usageOf(chunk.usageMetadata)
+			}
+			if !core.isNil(chunk.modelVersion) {
+				state.model = str(chunk.modelVersion)
+			}
+			cands := chunk.candidates ?? []
+			if len(cands) == 0 {
+				return
+			}
+			cand := cands[0]
+			if !core.isNil(cand.finishReason) {
+				state.finishReason = str(cand.finishReason)
+			}
+			for p in (cand.content ?? {}).parts ?? [] {
+				if !core.isNil(p.text) {
+					piece := str(p.text)
+					state.text += piece
+					params.onDelta?.(piece)
+				}
+				if !core.isNil(p.functionCall) {
+					fc := p.functionCall
+					state.toolCalls.push({
+						id:           str(fc.id ?? ''),
+						name:         str(fc.name ?? ''),
+						arguments:    parseArguments(fc.args),
+						rawArguments: core.encode(fc.args ?? {}),
+					})
+				}
+			}
+		},
+
+		streamResult: state => {
+			return {
+				text:         state.text,
+				reasoning:    state.reasoning,
+				toolCalls:    state.toolCalls,
+				finishReason: state.finishReason,
+				usage:        state.usage,
+				model:        state.model,
+				raw:          nil,
+			}
+		},
+
+		embedRequest: req => {
+			model := modelPath(req.model ?? preset.embedModel ?? 'text-embedding-004')
+			requests := req.input.map(t => ({
+				model:   'models/${model}',
+				content: {parts: [{text: t}]},
+			}))
+			return {
+				url:     core.joinUrl(spec.baseUrl, '/models/${model}:batchEmbedContents') + '?key=' + @url.encodeURIComponent(str(spec.apiKey ?? '')),
+				headers: headers(),
+				body:    {requests: requests},
+				model:   model,
+				stream:  false,
+			}
+		},
+
+		embedParse: text => {
+			body := core.decodeJson(text)
+			return {
+				vectors: (body.embeddings ?? []).map(e => e.values),
+				usage:   core.newUsage(),
+				model:   '',
+				raw:     body,
+			}
+		},
+	}
+}

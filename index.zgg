@@ -1,0 +1,119 @@
+// index.zgg —— llm：ZGG 的统一大模型客户端
+//
+// 目标：一套参数，调各家模型。
+//
+//   llm := import('llm')
+//
+//   // 1. 最快的一次性调用（provider/apiKey/model 都放在第二个参数里）
+//   println(llm.ask('用一句话介绍 ZGG', {provider: 'deepseek'}))
+//
+//   // 2. 客户端：一次配置，多次调用
+//   c := llm.Client('deepseek', {
+//       apiKey:  @sys.env('DEEPSEEK_API_KEY'),
+//       model:   'deepseek-chat',
+//       timeout: '120s',
+//       retry:   2,
+//   })
+//   println(c.ask('你好'))
+//
+//   // 3. 流式
+//   c.stream('写一首关于秋天的短诗', {onDelta: t => printf('%s', t)})
+//
+//   // 4. 工具 + 自动多步
+//   agent := llm.Agent(c, {tools: [llm.tool('now', '当前时间', {}, () => @time.now().format())]})
+//   println(agent.run('现在几点？').text)
+
+core := import('./core')
+presets := import('./presets')
+clientMod := import('./client')
+conversationMod := import('./conversation')
+agentMod := import('./agent')
+toolsMod := import('./tools')
+
+export version := '0.1.0'
+
+// 类与工厂
+export Client := clientMod.Client
+export Conversation := conversationMod.Conversation
+export Agent := agentMod.Agent
+export tool := toolsMod.tool
+export schema := toolsMod.schema
+
+// 常用小工具
+export image := core.image
+export extractJson := core.extractJson
+export usage := core.newUsage
+
+// 厂商预设（可直接读，也可用 register 追加）
+export providers := presets.presets
+export names := presets.names
+export defaultProvider := presets.defaultName
+
+export func preset(name) {
+	return presets.get(name)
+}
+
+// 注册自定义厂商/网关预设
+//   llm.register('mycorp', {adapter: 'openai', baseUrl: 'http://llm.corp/v1', model: 'qwen2.5'})
+export func register(name, conf) {
+	assert str(name ?? '') != '', 'register 需要厂商名'
+	presets.presets[str(name)] = {...(conf ?? {}), name: str(name)}
+	return presets.presets[str(name)]
+}
+
+// ---------------------------------------------------------------- 一次性调用
+
+func newClient(options) {
+	options = options ?? {}
+	return Client(options.provider ?? presets.defaultName, options)
+}
+
+export func chat(input, options) {
+	return newClient(options).chat(input, core.genParams(options))
+}
+
+export func ask(input, options) {
+	return chat(input, options).text
+}
+
+export func stream(input, options) {
+	return newClient(options).stream(input, core.genParams(options))
+}
+
+export func json(input, options) {
+	return newClient(options).json(input, core.genParams(options))
+}
+
+export func embed(input, options) {
+	return newClient(options).embed(input, core.genParams(options))
+}
+
+// 并发批量问答：结果按输入顺序返回，单项失败不会中断整批
+//   llm.batch(['问题1', '问题2'], {provider: 'deepseek', concurrency: 2})
+//   -> [{ok, text, error}, ...]
+export func batch(inputs, options) {
+	options = options ?? {}
+	c := newClient(options)
+	params := core.genParams(options)
+	limit := @concurrent.Limiter(options.concurrency ?? 4)
+	futures := inputs.map(text => limit.run(() => {
+		try {
+			return {ok: true, text: c.ask(text, params), error: ''}
+		} catch (e) {
+			return {ok: false, text: '', error: e.message}
+		}
+	}))
+	rv := futures.map(f => f.await())
+	limit.wait()
+	return rv
+}
+
+if isMain {
+	println('llm ${version} —— ZGG 统一大模型客户端')
+	println('内置厂商: ${presets.names().join(', ')}')
+	println('')
+	println('用法示例:')
+	println('  llm := import(\'llm\')')
+	println('  c := llm.Client(\'deepseek\', {apiKey: @sys.env(\'DEEPSEEK_API_KEY\')})')
+	println('  println(c.ask(\'你好\'))')
+}

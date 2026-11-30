@@ -1,0 +1,19 @@
+// stream.zgg —— 流式输出，顺便统计 token 与耗时
+//
+//   export DEEPSEEK_API_KEY=sk-xxx
+//   zgg examples/stream.zgg
+
+llm := import('../index')
+
+c := llm.Client('deepseek', {})
+
+r := c.stream('写一首八行的现代诗，主题是秋天', {
+	onDelta:     t => printf('%s', t),
+	onReasoning: t => printf('[思考]%s', t),
+})
+
+println('')
+println('---')
+printf('模型: %s\n', r.model)
+printf('用量: prompt=%d completion=%d total=%d\n', r.usage.promptTokens, r.usage.completionTokens, r.usage.totalTokens)
+printf('耗时: %dms\n', r.latencyMs)

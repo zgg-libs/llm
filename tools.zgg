@@ -1,0 +1,91 @@
+// tools.zgg —— 工具（function calling）定义
+//
+// 用最少的样板把"一个 ZGG 函数"变成模型能调用的工具：
+//
+//   weather := llm.tool('getWeather', '查询城市天气', {
+//       city: 'string',
+//       unit: {enum: ['c', 'f'], description: '温度单位', required: false},
+//   }, args => ({city: args.city, temp: 26}))
+//
+// 参数描述支持三种写法：
+//   'string'                        简写，必填
+//   {type: 'integer', description: '...'}
+//   {enum: ['a', 'b']}              省略 type 时按 string 处理
+
+core := import('./core')
+
+export func tool(name, description, params, handler) {
+	if isCallable(description) {
+		handler = description
+		description = ''
+		params = {}
+	} else if isCallable(params) {
+		handler = params
+		params = {}
+	}
+	assert isCallable(handler), 'llm.tool 的最后一个参数必须是执行函数'
+	assert str(name ?? '') != '', 'llm.tool 需要工具名'
+	return {
+		name:        str(name),
+		description: str(description ?? ''),
+		parameters:  schema(params),
+		handler:     handler,
+	}
+}
+
+// 把简写的参数表转成 JSON Schema；已经是 JSON Schema 时原样返回
+export func schema(params) {
+	p := params ?? {}
+	if p is Object && p.type == 'object' && !core.isNil(p.properties) {
+		return p
+	}
+	props := {}
+	required := []
+	for name, spec in p {
+		item := param(spec)
+		props[name] = item.schema
+		if item.required {
+			required.push(name)
+		}
+	}
+	rv := {type: 'object', properties: props}
+	if len(required) > 0 {
+		rv.required = required
+	}
+	return rv
+}
+
+func param(spec) {
+	if spec is Str {
+		return {schema: {type: normalizeType(spec)}, required: true}
+	}
+	assert spec is Object, '工具参数描述必须是字符串或对象'
+	required := spec.required ?? true
+	typ := normalizeType(spec.type ?? 'string')
+	s := {type: typ}
+	for k in ['description', 'enum', 'default', 'minimum', 'maximum', 'pattern', 'format', 'minLength', 'maxLength'] {
+		if !isUndefined(spec[k]) {
+			s[k] = spec[k]
+		}
+	}
+	if typ == 'array' {
+		if spec.items is Str {
+			s.items = {type: normalizeType(spec.items)}
+		} else if spec.items is Object {
+			s.items = spec.items
+		}
+	}
+	return {schema: s, required: required}
+}
+
+func normalizeType(t) {
+	return when str(t ?? 'string').lower() {
+		'str', 'text'              -> 'string'
+		'int', 'long'              -> 'integer'
+		'num', 'float', 'double'   -> 'number'
+		'bool'                     -> 'boolean'
+		'obj'                      -> 'object'
+		'arr', 'list'              -> 'array'
+		else                       -> str(t ?? 'string').lower()
+	}
+}

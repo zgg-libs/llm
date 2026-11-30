@@ -1,0 +1,39 @@
+// agent.zgg —— 工具调用：模型自己决定什么时候调函数、调几次
+//
+//   export DEEPSEEK_API_KEY=sk-xxx
+//   zgg examples/agent.zgg
+
+llm := import('../index')
+
+c := llm.Client('deepseek', {})
+
+now := llm.tool('getNow', '获取当前日期和时间', {}, args => {
+	return @time.now().format('%Y-%m-%d %H:%M:%S')
+})
+
+add := llm.tool('add', '两个数字相加', {
+	a: 'number',
+	b: 'number',
+}, args => {
+	return args.a + args.b
+})
+
+weather := llm.tool('getWeather', '查询城市天气（示例数据）', {
+	city: 'string',
+}, args => {
+	// 真实项目这里换成 HTTP 请求
+	return {city: args.city, temp: 26, condition: '晴'}
+})
+
+agent := llm.Agent(c, {
+	system:   '你可以调用工具来回答。需要实时信息时先调工具，不要编造。',
+	tools:    [now, add, weather],
+	maxSteps: 6,
+	onStep:   step => println('[调用] ${step.name}(${@json.encode(step.arguments).trim()}) -> ${step.result}'),
+	debug:    true,
+})
+
+r := agent.run('现在几点？顺便算一下 12 + 30，再看看北京天气')
+println('')
+println(r.text)
+println('工具调用 ${len(r.steps)} 次，共 ${r.usage.totalTokens} tokens')

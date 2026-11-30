@@ -1,0 +1,442 @@
+// core.zgg —— 与厂商无关的公共逻辑
+//
+// 这里放四类东西：
+//   1. 值/环境/时间小工具
+//   2. 统一的失败消息与重试判定
+//   3. SSE 解析（所有厂商的流式响应都是 SSE，只是事件格式不同）
+//   4. 消息、图片、JSON 的归一化
+// 厂商差异一律放在 providers/ 下，core 不出现任何厂商名。
+
+// ---------------------------------------------------------------- 值
+
+export func isNil(v) {
+	return v == nil || v == undefined
+}
+
+export func isBlank(v) {
+	return isNil(v) || str(v).trim() == ''
+}
+
+// 依次尝试多个环境变量，返回第一个非空值
+export func firstEnv(names, dflt) {
+	for name in names ?? [] {
+		v := @sys.env(name)
+		if !isBlank(v) {
+			return str(v).trim()
+		}
+	}
+	return dflt ?? ''
+}
+
+// 截断长文本，避免把整段响应塞进日志/异常消息
+export func clip(s, n) {
+	t := str(s ?? '')
+	if len(t) <= n {
+		return t
+	}
+	return t.substr(0, n) + '...'
+}
+
+// ---------------------------------------------------------------- 失败
+
+// 统一的 HTTP 失败消息：[厂商/模型] HTTP 状态: 响应体片段
+export func errorText(provider, model, status, body) {
+	return 'llm 调用失败 [${provider}/${model}] HTTP ${status}: ${clip(body, 600)}'
+}
+
+// 这些状态码值得重试：限流、超时、服务端临时故障
+export func isRetryable(status) {
+	return status == 408 || status == 409 || status == 425 || status == 429 || status >= 500
+}
+
+// ---------------------------------------------------------------- 地址与时间
+
+export func joinUrl(baseUrl, path) {
+	b := str(baseUrl ?? '').trim()
+	p := str(path ?? '')
+	while b.endsWith('/') {
+		b = b.substr(0, -1)
+	}
+	if p == '' {
+		return b
+	}
+	if !p.startsWith('/') {
+		p = '/' + p
+	}
+	return b + p
+}
+
+// timeout 既支持 '60s' 这种时长字符串，也支持数字（秒）
+export func timeoutText(v, dflt) {
+	if isNil(v) {
+		return dflt
+	}
+	if v is Int || v is Float {
+		return '${int(v * 1000)}ms'
+	}
+	return str(v)
+}
+
+export func nowMs() {
+	return int(@time.now().unixNano / 1000000)
+}
+
+export func sleepMs(ms) {
+	if ms > 0 {
+		@time.sleep('${int(ms)}ms')
+	}
+}
+
+// ---------------------------------------------------------------- JSON
+
+// 返回 [是否成功, 解析结果或错误信息]，不抛错，适合探测式解析
+export func tryDecode(text) {
+	try {
+		return [true, @json.decode(text)]
+	} catch (e) {
+		return [false, e.message]
+	}
+}
+
+export func decodeJson(text) {
+	r := tryDecode(text)
+	assert r[0], 'JSON 解析失败: ${r[1]}，原文: ${clip(text, 300)}'
+	return r[1]
+}
+
+// @json.encode 会在末尾带一个换行（Go json.Encoder 的行为），
+// 拼进消息内容/请求体时统一去掉，避免多出尾随空白。
+export func encode(v) {
+	return @json.encode(v).trim()
+}
+
+// 从模型输出里抠出 JSON：容忍 ```json 围栏、前后解释文字、前后缀说明
+export func extractJson(text) {
+	s := str(text ?? '').trim()
+	if s == '' {
+		return undefined
+	}
+	candidates := [s]
+	for fence in ['```json', '```JSON', '```'] {
+		p := s.indexOf(fence)
+		if p < 0 {
+			continue
+		}
+		inner := s.substr(p + len(fence))
+		q := inner.indexOf('```')
+		if q >= 0 {
+			candidates.push(inner.substr(0, q).trim())
+		}
+	}
+	for pair in [['{', '}'], ['[', ']']] {
+		// 文本里可能先出现别的括号（例如"格式是 {...}，结果：{...}"），
+		// 所以从每个起始括号都试一次，最多 8 次，避免长文本上白跑
+		from := 0
+		tried := 0
+		while tried < 8 {
+			p := s.indexOf(pair[0], from)
+			if p < 0 {
+				break
+			}
+			q := s.lastIndexOf(pair[1])
+			if q > p {
+				candidates.push(s.substr(p, q + 1))
+			}
+			from = p + 1
+			tried++
+		}
+	}
+	for c in candidates {
+		r := tryDecode(c)
+		if r[0] {
+			return r[1]
+		}
+	}
+	return undefined
+}
+
+// ---------------------------------------------------------------- 生成参数
+
+// 从 options 里挑出"本次请求"的参数，避免把 apiKey/baseUrl 之类混进请求体
+GEN_KEYS := [
+	'model', 'system', 'temperature', 'topP', 'maxTokens', 'stop',
+	'tools', 'toolChoice', 'json', 'schema', 'seed', 'extra', 'headers',
+	'onDelta', 'onReasoning', 'onEvent', 'onRetry', 'streamTimeout',
+]
+
+export func genParams(options) {
+	rv := {}
+	if isNil(options) {
+		return rv
+	}
+	for k in GEN_KEYS {
+		v := options[k]
+		if v != undefined {
+			rv[k] = v
+		}
+	}
+	return rv
+}
+
+// ---------------------------------------------------------------- 用量
+
+export func newUsage() {
+	return {promptTokens: 0, completionTokens: 0, totalTokens: 0}
+}
+
+export func addUsage(total, one) {
+	if isNil(one) {
+		return total
+	}
+	total.promptTokens += one.promptTokens ?? 0
+	total.completionTokens += one.completionTokens ?? 0
+	total.totalTokens += one.totalTokens ?? (one.promptTokens ?? 0) + (one.completionTokens ?? 0)
+	return total
+}
+
+// ---------------------------------------------------------------- 消息
+
+// 把各种输入形态统一成 {system, messages}
+//   '你好'                            -> 一条 user 消息
+//   [{role: 'user', content: '你好'}]  -> 原样（system 消息会被提出来）
+//   {messages: [...], system: '...'}   -> 对象形态
+export func normalizeMessages(input, params) {
+	params = params ?? {}
+	system := str(params.system ?? '').trim()
+	raw := []
+	if input is Str {
+		raw = [{role: 'user', content: input}]
+	} else if input is Array {
+		raw = input
+	} else if input is Object {
+		if !isNil(input.system) {
+			system = mergeSystem(system, input.system)
+		}
+		body := input.messages ?? input.prompt ?? input.content
+		if body is Str {
+			raw = [{role: 'user', content: body}]
+		} else if body is Array {
+			raw = body
+		} else {
+			assert false, 'chat 输入的 messages / prompt / content 必须是字符串或消息数组'
+		}
+	} else {
+		assert false, 'chat 输入必须是字符串、消息数组或 {messages: [...]} 对象，收到 ${typeName(input)}'
+	}
+
+	messages := []
+	for item in raw {
+		m := item
+		if m is Str {
+			m = {role: 'user', content: m}
+		}
+		assert m is Object, '每条消息必须是对象或字符串，收到 ${typeName(m)}'
+		role := str(m.role ?? 'user').lower()
+		if role == 'system' {
+			system = mergeSystem(system, m.content)
+			continue
+		}
+		assert role in ['user', 'assistant', 'tool'], '不支持的消息角色: ${role}'
+		msg := {role: role}
+		if role == 'tool' {
+			msg.content = contentText(m.content)
+			msg.toolCallId = str(m.toolCallId ?? m.tool_call_id ?? m.id ?? '')
+			msg.name = str(m.name ?? '')
+		} else {
+			msg.content = normalizeContent(m.content)
+		}
+		calls := m.toolCalls ?? m.tool_calls
+		if !isNil(calls) {
+			msg.toolCalls = calls
+		}
+		messages.push(msg)
+	}
+	assert len(messages) > 0, 'chat 至少需要一条消息'
+	return {system: system, messages: messages}
+}
+
+func mergeSystem(a, b) {
+	if isBlank(b) {
+		return a
+	}
+	if isBlank(a) {
+		return str(b)
+	}
+	return a + '\n' + str(b)
+}
+
+// 多模态内容归一化：字符串、纯文本片段、{image: 路径或 URL}
+export func normalizeContent(content) {
+	if isNil(content) {
+		return ''
+	}
+	if content is Str {
+		return content
+	}
+	assert content is Array, 'content 必须是字符串或片段数组'
+	parts := []
+	for p in content {
+		if p is Str {
+			parts.push({type: 'text', text: p})
+			continue
+		}
+		assert p is Object, 'content 片段必须是字符串或对象'
+		if !isNil(p.type) {
+			parts.push(p)
+		} else if !isNil(p.text) {
+			parts.push({type: 'text', text: str(p.text)})
+		} else if !isNil(p.image) {
+			parts.push(loadImage(p.image, p.mime))
+		} else {
+			assert false, '无法识别的 content 片段: ${encode(p)}'
+		}
+	}
+	return parts
+}
+
+// 把数组内容拍平成纯文本（用于 assistant 消息、工具结果等只需要文本的地方）
+export func contentText(content) {
+	if isNil(content) {
+		return ''
+	}
+	if content is Str {
+		return content
+	}
+	if content is Array {
+		return content.map(p => {
+			if p is Str {
+				return p
+			}
+			return str(p.text ?? '')
+		}).join('')
+	}
+	return str(content)
+}
+
+// ---------------------------------------------------------------- 图片
+
+export func guessMime(path) {
+	return when @path.ext(str(path ?? '')).lower() {
+		'.jpg', '.jpeg' -> 'image/jpeg'
+		'.webp'        -> 'image/webp'
+		'.gif'         -> 'image/gif'
+		'.bmp'         -> 'image/bmp'
+		else           -> 'image/png'
+	}
+}
+
+// 本地文件读成 base64；http(s) 地址原样交给厂商拉取
+export func loadImage(src, mime) {
+	s := str(src ?? '').trim()
+	assert s != '', 'image 需要一个本地路径或 http(s) 地址'
+	m := mime ?? guessMime(s)
+	if s.startsWith('http://', 'https://') {
+		return {type: 'image', url: s, mime: m}
+	}
+	bs := @file.readBytes(s)!
+	return {type: 'image', mime: m, base64: bs.base64()}
+}
+
+// 供用户写 [{role:'user', content: ['看这张图：', llm.image('./a.png')]}]
+export func image(src, mime) {
+	return loadImage(src, mime)
+}
+
+// ---------------------------------------------------------------- SSE
+
+// SSE 的切分在"字节层"完成：
+//   http 的 chunk 可能把一个 UTF-8 汉字切成两半，而 ZGG 的 Str 是 []rune，
+//   直接 str(bytes) 会把残缺字节变成 U+FFFD。所以这里先把字节转成十六进制
+//   （纯 ASCII，绝对无损）再拼，凑满一个完整事件后才解码成字符串。
+// 十六进制里一个字节占两个字符，事件分隔符只能从偶数下标开始。
+
+func sseBoundaryHex(hexBuf) {
+	p1 := findHexEven(hexBuf, '0a0a')
+	p2 := findHexEven(hexBuf, '0d0a0d0a')
+	if p1 < 0 && p2 < 0 {
+		return nil
+	}
+	if p1 >= 0 && (p2 < 0 || p1 < p2) {
+		return [p1, 4]
+	}
+	return [p2, 8]
+}
+
+// 只接受偶数下标的匹配，避免把两个字节的半个十六进制位误判成分隔符
+func findHexEven(hexBuf, pattern) {
+	from := 0
+	while true {
+		p := hexBuf.indexOf(pattern, from)
+		if p < 0 {
+			return -1
+		}
+		if p % 2 == 0 {
+			return p
+		}
+		from = p + 1
+	}
+}
+
+// 解析一个 SSE 事件块。data 多行时按规范用 \n 连接
+export func parseSseEvent(block) {
+	eventName := ''
+	datas := []
+	for raw in str(block).split('\n') {
+		line := raw.replaceAll('\r', '')
+		if line == '' || line.startsWith(':') {
+			continue
+		}
+		p := line.indexOf(':')
+		if p < 0 {
+			continue
+		}
+		field := line.substr(0, p)
+		val := line.substr(p + 1)
+		if val.startsWith(' ') {
+			val = val.substr(1)
+		}
+		if field == 'event' {
+			eventName = val
+		} else if field == 'data' {
+			datas.push(val)
+		}
+	}
+	return {event: eventName, data: datas.join('\n')}
+}
+
+// 边读边切事件；onEvent 返回 'done' 时提前结束（例如收到 [DONE]）
+export func readSse(rsp, onEvent, chunkSize) {
+	next := rsp.chunk(chunkSize ?? 4096)
+	closed := false
+	hexBuf := ''
+	while !closed {
+		chunk := next()
+		data := chunk[0]
+		ok := chunk[1]
+		if data.len() > 0 {
+			hexBuf += data.hex()
+		}
+		while true {
+			boundary := sseBoundaryHex(hexBuf)
+			if boundary == nil {
+				break
+			}
+			block := str(Bytes.fromHex(hexBuf.substr(0, boundary[0])))
+			hexBuf = hexBuf.substr(boundary[0] + boundary[1])
+			ev := parseSseEvent(block)
+			if ev.data != '' && onEvent(ev) == 'done' {
+				return
+			}
+		}
+		if !ok {
+			closed = true
+		}
+	}
+	// 收尾：最后一段可能没有空行
+	if hexBuf != '' {
+		ev := parseSseEvent(str(Bytes.fromHex(hexBuf)))
+		if ev.data != '' {
+			onEvent(ev)
+		}
+	}
+}

@@ -1,0 +1,631 @@
+// tests/test_mock.zgg —— 全链路自测（不需要联网，也不需要真实 API Key）
+//
+// 做法：在本机起一个假的大模型服务，把三家协议都实现一遍，
+// 然后把 llm 库完整跑一遍：对话 / 流式 / 工具调用 / 重试 / JSON / 向量 / 多轮。
+//
+// 运行：
+//   cd llm
+//   zgg tests/test_mock.zgg
+
+llm := import('../index')
+core := import('../core')
+
+// ---------------------------------------------------------------- 断言
+
+passed := 0
+failed := 0
+
+func ok(name, cond, detail) {
+	if cond {
+		passed++
+		println('  ok   ' + name)
+	} else {
+		failed++
+		println('  FAIL ' + name + (isUndefined(detail) ? '' : '  -> ' + str(detail)))
+	}
+}
+
+func eq(name, got, want) {
+	ok(name, got == want, 'got ' + str(got) + ', want ' + str(want))
+}
+
+func contains(name, text, part) {
+	ok(name, str(text ?? '').indexOf(part) >= 0, str(text ?? ''))
+}
+
+func expectError(name, fn, part) {
+	msg := ''
+	try {
+		fn()
+	} catch (e) {
+		msg = e.message
+	}
+	ok(name, msg != '' && msg.indexOf(part) >= 0, msg)
+}
+
+// 模拟 http.Response：按给定的字节片段逐块返回，用来测试跨 chunk 的 UTF-8
+func makeFakeResponse(parts) {
+	i := 0
+	return {
+		chunk: size => {
+			return () => {
+				if i >= len(parts) {
+					return [bytes(''), false]
+				}
+				p := parts[i]
+				i++
+				return [p, true]
+			}
+		},
+	}
+}
+
+func hasRole(body, role) {
+	for m in body.messages ?? [] {
+		if m.role == role {
+			return true
+		}
+	}
+	return false
+}
+
+func lastUser(body) {
+	msgs := body.messages ?? []
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].role == 'user' {
+			c := msgs[i].content
+			if c is Str {
+				return c
+			}
+			return @json.encode(c).trim()
+		}
+	}
+	return ''
+}
+
+func hasGeminiToolResult(body) {
+	for m in body.contents ?? [] {
+		for p in m.parts ?? [] {
+			if !isUndefined(p.functionResponse) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAnthropicToolResult(body) {
+	for m in body.messages ?? [] {
+		for b in m.content ?? [] {
+			if b is Object && b.type == 'tool_result' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- 假服务端
+
+cap := {openai: nil, openaiAuth: '', openaiExtra: '', anthropic: nil, anthropicKey: '', anthropicVersion: '', gemini: nil, geminiQuery: '', flaky: 0}
+
+func sseText() {
+	return 'data: {"model":"mock","choices":[{"delta":{"role":"assistant","content":"流式"}}]}\n\n' +
+		'data: {"model":"mock","choices":[{"delta":{"content":"回答"}}]}\n\n' +
+		'data: {"model":"mock","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}\n\n' +
+		'data: [DONE]\n\n'
+}
+
+func sseToolCalls() {
+	return 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"getWeather","arguments":"{\\"city\\":"}}]}}]}\n\n' +
+		'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"杭州\\"}"}}]}}]}\n\n' +
+		'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+		'data: [DONE]\n\n'
+}
+
+srv := @http.createServer()
+
+srv.route('/v1/chat/completions', ctx => {
+	body := @json.decode(ctx.getBodyStr())
+	cap.openai = body
+	cap.openaiAuth = ctx.getHeader('Authorization')
+	cap.openaiExtra = ctx.getHeader('X-Test')
+
+	if body.model == 'bad-model' {
+		ctx.write(400, '{"error":{"message":"invalid model"}}')
+		return
+	}
+	if body.stream {
+		ctx.setHeader('Content-Type', 'text/event-stream')
+		if len(body.tools ?? []) > 0 && !hasRole(body, 'tool') {
+			ctx.write(200, sseToolCalls())
+		} else {
+			ctx.write(200, sseText())
+		}
+		return
+	}
+	if !isUndefined(body.response_format) {
+		ctx.writeJson(200, {
+			model: body.model,
+			choices: [{index: 0, message: {role: 'assistant', content: '```json\n{"answer": 42}\n```'}, finish_reason: 'stop'}],
+			usage: {prompt_tokens: 5, completion_tokens: 6, total_tokens: 11},
+		})
+		return
+	}
+	if len(body.tools ?? []) > 0 && !hasRole(body, 'tool') {
+		ctx.writeJson(200, {
+			model: body.model,
+			choices: [{
+				index: 0,
+				message: {
+					role: 'assistant',
+					content: '',
+					tool_calls: [{
+						id: 'call_7',
+						type: 'function',
+						function: {name: 'getWeather', arguments: '{"city":"北京"}'},
+					}],
+				},
+				finish_reason: 'tool_calls',
+			}],
+			usage: {prompt_tokens: 20, completion_tokens: 8, total_tokens: 28},
+		})
+		return
+	}
+	if hasRole(body, 'tool') {
+		ctx.writeJson(200, {
+			model: body.model,
+			choices: [{index: 0, message: {role: 'assistant', content: '北京 26 度'}, finish_reason: 'stop'}],
+			usage: {prompt_tokens: 30, completion_tokens: 6, total_tokens: 36},
+		})
+		return
+	}
+	ctx.writeJson(200, {
+		model: body.model,
+		choices: [{index: 0, message: {role: 'assistant', content: 'echo:' + lastUser(body)}, finish_reason: 'stop'}],
+		usage: {prompt_tokens: 4, completion_tokens: 2, total_tokens: 6},
+	})
+})
+
+srv.route('/plain/v1/chat/completions', ctx => {
+	// 故意忽略 stream，返回普通 JSON，测试客户端的降级路径
+	ctx.writeJson(200, {
+		model: 'plain',
+		choices: [{index: 0, message: {role: 'assistant', content: '非流式兜底'}, finish_reason: 'stop'}],
+		usage: {prompt_tokens: 2, completion_tokens: 3, total_tokens: 5},
+	})
+})
+
+srv.route('/flaky/v1/chat/completions', ctx => {
+	cap.flaky++
+	if cap.flaky <= 2 {
+		ctx.write(429, '{"error":{"message":"rate limited"}}')
+		return
+	}
+	ctx.writeJson(200, {
+		model: 'flaky',
+		choices: [{index: 0, message: {role: 'assistant', content: '终于成功'}, finish_reason: 'stop'}],
+		usage: {prompt_tokens: 1, completion_tokens: 1, total_tokens: 2},
+	})
+})
+
+srv.route('/v1/embeddings', ctx => {
+	body := @json.decode(ctx.getBodyStr())
+	rows := []
+	for i in len(body.input) {
+		rows.push({index: i, embedding: [0.1 * i, 0.2 * i]})
+	}
+	ctx.writeJson(200, {model: body.model, data: rows, usage: {prompt_tokens: len(body.input), total_tokens: len(body.input)}})
+})
+
+// ---- Anthropic
+
+func anthropicEvent(name, data) {
+	return 'event: ${name}\ndata: ${data}\n\n'
+}
+
+srv.route('/v1/messages', ctx => {
+	body := @json.decode(ctx.getBodyStr())
+	cap.anthropic = body
+	cap.anthropicKey = ctx.getHeader('x-api-key')
+	cap.anthropicVersion = ctx.getHeader('anthropic-version')
+
+	if body.stream {
+		ctx.setHeader('Content-Type', 'text/event-stream')
+		s := ''
+		s += anthropicEvent('message_start', '{"type":"message_start","message":{"model":"claude-mock","usage":{"input_tokens":12}}}')
+		s += anthropicEvent('content_block_start', '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}')
+		s += anthropicEvent('content_block_delta', '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"流式"}}')
+		s += anthropicEvent('content_block_delta', '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"回答"}}')
+		s += anthropicEvent('content_block_stop', '{"type":"content_block_stop","index":0}')
+		s += anthropicEvent('message_delta', '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}')
+		s += anthropicEvent('message_stop', '{"type":"message_stop"}')
+		ctx.write(200, s)
+		return
+	}
+	if len(body.tools ?? []) > 0 && !hasAnthropicToolResult(body) {
+		ctx.writeJson(200, {
+			id: 'msg_1',
+			type: 'message',
+			role: 'assistant',
+			model: body.model,
+			content: [
+				{type: 'text', text: '我查一下'},
+				{type: 'tool_use', id: 'toolu_1', name: 'getWeather', input: {city: '上海'}},
+			],
+			stop_reason: 'tool_use',
+			usage: {input_tokens: 20, output_tokens: 9},
+		})
+		return
+	}
+	text := '上海 22 度'
+	if str(body.system ?? '').indexOf('JSON') >= 0 {
+		text = '{"answer": 7}'
+	}
+	ctx.writeJson(200, {
+		id: 'msg_2',
+		type: 'message',
+		role: 'assistant',
+		model: body.model,
+		content: [{type: 'text', text: text}],
+		stop_reason: 'end_turn',
+		usage: {input_tokens: 30, output_tokens: 7},
+	})
+})
+
+// ---- Gemini
+
+srv.route('/v1beta/models/gemini-mock:generateContent', ctx => {
+	body := @json.decode(ctx.getBodyStr())
+	cap.gemini = body
+	cap.geminiQuery = ctx.querystr
+
+	if reqHas(body, 'generationConfig', 'responseMimeType') {
+		ctx.writeJson(200, {
+			candidates: [{content: {role: 'model', parts: [{text: '{"answer": 7}'}]}, finishReason: 'STOP'}],
+			usageMetadata: {promptTokenCount: 5, candidatesTokenCount: 5, totalTokenCount: 10},
+		})
+		return
+	}
+	if len(body.tools ?? []) > 0 && !hasGeminiToolResult(body) {
+		ctx.writeJson(200, {
+			candidates: [{
+				content: {role: 'model', parts: [{functionCall: {name: 'getWeather', args: {city: '深圳'}}}]},
+				finishReason: 'STOP',
+			}],
+			usageMetadata: {promptTokenCount: 15, candidatesTokenCount: 5, totalTokenCount: 20},
+		})
+		return
+	}
+	ctx.writeJson(200, {
+		candidates: [{content: {role: 'model', parts: [{text: '深圳 30 度'}]}, finishReason: 'STOP'}],
+		modelVersion: 'gemini-mock-001',
+		usageMetadata: {promptTokenCount: 20, candidatesTokenCount: 6, totalTokenCount: 26},
+	})
+})
+
+func reqHas(body, section, key) {
+	s := body[section]
+	if isUndefined(s) {
+		return false
+	}
+	return !isUndefined(s[key])
+}
+
+srv.route('/v1beta/models/gemini-mock:streamGenerateContent', ctx => {
+	ctx.setHeader('Content-Type', 'text/event-stream')
+	s := ''
+	s += 'data: {"candidates":[{"content":{"parts":[{"text":"你好"}]}}]}\n\n'
+	s += 'data: {"candidates":[{"content":{"parts":[{"text":"，Gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3,"totalTokenCount":7}}\n\n'
+	ctx.write(200, s)
+})
+
+srv.route('/v1beta/models/text-embedding-004:batchEmbedContents', ctx => {
+	body := @json.decode(ctx.getBodyStr())
+	embs := []
+	for i in len(body.requests) {
+		embs.push({values: [0.5, 0.25]})
+	}
+	ctx.writeJson(200, {embeddings: embs})
+})
+
+job := @concurrent.start(() => srv.serve('127.0.0.1:18990'))
+@time.sleep('300ms')
+
+// ---------------------------------------------------------------- 准备
+
+imgPath := '/tmp/llm_test_pixel.png'
+@file.rewrite(imgPath, bytes('PNG-FAKE-DATA'))
+
+openai := llm.Client('openai', {
+	apiKey:  'sk-test',
+	baseUrl: 'http://127.0.0.1:18990/v1',
+	model:   'gpt-mock',
+	retry:   0,
+	headers: {'X-Base': 'base'},
+})
+
+anthropic := llm.Client('anthropic', {
+	apiKey:  'ak-test',
+	baseUrl: 'http://127.0.0.1:18990/v1',
+	model:   'claude-mock',
+	retry:   0,
+})
+
+gemini := llm.Client('gemini', {
+	apiKey:  'gk-test',
+	baseUrl: 'http://127.0.0.1:18990/v1beta',
+	model:   'gemini-mock',
+	retry:   0,
+})
+
+// ---------------------------------------------------------------- 基础
+
+println('== 基础 ==')
+eq('版本号', llm.version, '0.1.0')
+ok('内置 11 家厂商', len(llm.names()) == 11, llm.names())
+ok('预设里有 deepseek', !isUndefined(llm.preset('deepseek')))
+eq('默认厂商', llm.defaultProvider, 'deepseek')
+eq('info.model', openai.info().model, 'gpt-mock')
+eq('info.adapter', openai.info().adapter, 'openai')
+
+// ---------------------------------------------------------------- OpenAI 协议
+
+println('== OpenAI 协议 ==')
+r := openai.chat('你好')
+eq('chat 文本', r.text, 'echo:你好')
+eq('chat usage', r.usage.totalTokens, 6)
+eq('chat finish', r.finishReason, 'stop')
+ok('chat latency >= 0', r.latencyMs >= 0)
+eq('Authorization 头', cap.openaiAuth, 'Bearer sk-test')
+eq('默认模型', cap.openai.model, 'gpt-mock')
+
+r = openai.chat([{role: 'system', content: '你是助手'}, {role: 'user', content: '问题'}])
+eq('system 消息', cap.openai.messages[0].role, 'system')
+eq('system 内容', cap.openai.messages[0].content, '你是助手')
+eq('user 消息', cap.openai.messages[1].content, '问题')
+
+openai.chat('参数', {temperature: 0.3, maxTokens: 128, topP: 0.9})
+eq('temperature', cap.openai.temperature, 0.3)
+eq('max_tokens', cap.openai.max_tokens, 128)
+eq('top_p', cap.openai.top_p, 0.9)
+
+openai.chat('头覆盖', {headers: {'X-Test': 'yes'}})
+eq('单次请求头', cap.openaiExtra, 'yes')
+
+deltas := []
+events := 0
+sr := openai.stream('讲个笑话', {onDelta: d => deltas.push(d), onEvent: e => events++})
+eq('流式文本', sr.text, '流式回答')
+eq('流式增量', deltas.join('|'), '流式|回答')
+eq('流式 usage', sr.usage.totalTokens, 7)
+ok('收到原始事件', events >= 3, events)
+
+sr = openai.stream('天气', {tools: [llm.tool('getWeather', '查天气', {city: 'string'}, args => args)]})
+eq('流式工具数', len(sr.toolCalls), 1)
+eq('流式工具名', sr.toolCalls[0].name, 'getWeather')
+eq('流式工具参数', sr.toolCalls[0].arguments.city, '杭州')
+
+j := openai.json('给我 JSON', {schema: {type: 'object', properties: {answer: {type: 'integer'}}}})
+eq('JSON 解析', j.answer, 42)
+eq('response_format', cap.openai.response_format.type, 'json_schema')
+
+openai.chat([{role: 'user', content: ['看图：', llm.image(imgPath)]}])
+parts := cap.openai.messages[0].content
+eq('图片片段类型', parts[1].type, 'image_url')
+ok('图片 data URL', parts[1].image_url.url.startsWith('data:image/png;base64,'), parts[1].image_url.url)
+
+weather := llm.tool('getWeather', '查询城市天气', {
+	city: 'string',
+	unit: {enum: ['c', 'f'], required: false},
+}, args => ({city: args.city, temp: 26}))
+
+agent := llm.Agent(openai, {system: '天气助手', tools: [weather], maxSteps: 4})
+ar := agent.run('北京天气？')
+eq('Agent 最终文本', ar.text, '北京 26 度')
+eq('Agent 步数', len(ar.steps), 1)
+eq('Agent 工具名', ar.steps[0].name, 'getWeather')
+eq('Agent 工具参数', ar.steps[0].arguments.city, '北京')
+ok('Agent 使用量累加', ar.usage.totalTokens == 64, ar.usage)
+eq('工具结果回填', cap.openai.messages[-1].role, 'tool')
+eq('tool_call_id', cap.openai.messages[-1].tool_call_id, 'call_7')
+
+flaky := llm.Client('openai', {apiKey: 'k', baseUrl: 'http://127.0.0.1:18990/flaky/v1', model: 'flaky', retry: 2})
+retries := []
+fr := flaky.chat('再来一次', {onRetry: info => retries.push(info.reason)})
+eq('重试后成功', fr.text, '终于成功')
+eq('重试次数', len(retries), 2)
+eq('服务端请求次数', cap.flaky, 3)
+
+expectError('400 不重试', () => {
+	openai.chat('x', {model: 'bad-model'})
+}, 'HTTP 400')
+expectError('400 带响应体', () => {
+	openai.chat('x', {model: 'bad-model'})
+}, 'invalid model')
+
+em := openai.embed(['a', 'b'])
+eq('向量条数', len(em.vectors), 2)
+eq('向量维度', len(em.vectors[0]), 2)
+eq('向量内容', em.vectors[1][1], 0.2)
+
+// ---------------------------------------------------------------- Anthropic 协议
+
+println('== Anthropic 协议 ==')
+ar2 := anthropic.chat([{role: 'system', content: '你是助手'}, {role: 'user', content: '你好'}])
+eq('文本', ar2.text, '上海 22 度')
+eq('usage', ar2.usage.totalTokens, 37)
+eq('x-api-key', cap.anthropicKey, 'ak-test')
+eq('anthropic-version', cap.anthropicVersion, '2023-06-01')
+eq('system 在顶层', cap.anthropic.system, '你是助手')
+eq('max_tokens 默认值', cap.anthropic.max_tokens, 8192)
+eq('messages 不含 system', len(cap.anthropic.messages), 1)
+eq('内容块形态', cap.anthropic.messages[0].content[0].type, 'text')
+
+deltas = []
+sr2 := anthropic.stream('你好', {onDelta: d => deltas.push(d)})
+eq('流式文本', sr2.text, '流式回答')
+eq('流式增量', deltas.join('|'), '流式|回答')
+eq('流式 usage', sr2.usage.totalTokens, 18)
+eq('流式 finish', sr2.finishReason, 'end_turn')
+
+anthropic.chat([{role: 'user', content: ['看图：', llm.image(imgPath)]}])
+img := cap.anthropic.messages[0].content[1]
+eq('图片类型', img.type, 'image')
+eq('图片 base64 源', img.source.type, 'base64')
+eq('图片 mime', img.source.media_type, 'image/png')
+
+ja := anthropic.json('给我 JSON')
+eq('JSON（提示词约束）', ja.answer, 7)
+ok('JSON 提示写进 system', str(cap.anthropic.system).indexOf('JSON') >= 0, cap.anthropic.system)
+
+agentA := llm.Agent(anthropic, {system: '天气助手', tools: [weather]})
+arA := agentA.run('上海天气？')
+eq('Agent 文本', arA.text, '上海 22 度')
+eq('Agent 步数', len(arA.steps), 1)
+msgs := cap.anthropic.messages
+eq('assistant tool_use', msgs[1].content[1].type, 'tool_use')
+eq('tool_result 合并为一条 user', msgs[2].role, 'user')
+eq('tool_result 块', msgs[2].content[0].type, 'tool_result')
+eq('tool_use_id', msgs[2].content[0].tool_use_id, 'toolu_1')
+eq('消息条数（user/assistant/user）', len(msgs), 3)
+
+// ---------------------------------------------------------------- Gemini 协议
+
+println('== Gemini 协议 ==')
+gr := gemini.chat([{role: 'system', content: '你是助手'}, {role: 'user', content: '你好'}])
+eq('文本', gr.text, '深圳 30 度')
+eq('usage', gr.usage.totalTokens, 26)
+eq('modelVersion', gr.model, 'gemini-mock-001')
+eq('systemInstruction', cap.gemini.systemInstruction.parts[0].text, '你是助手')
+eq('contents 角色', cap.gemini.contents[0].role, 'user')
+contains('key 走 query', cap.geminiQuery, 'key=gk-test')
+
+deltas = []
+sr3 := gemini.stream('你好', {onDelta: d => deltas.push(d)})
+eq('流式文本', sr3.text, '你好，Gemini')
+eq('流式增量', deltas.join('|'), '你好|，Gemini')
+eq('流式 usage', sr3.usage.totalTokens, 7)
+
+gemini.chat([{role: 'user', content: ['看图：', llm.image(imgPath)]}])
+gimg := cap.gemini.contents[0].parts[1]
+ok('图片 inlineData', !isUndefined(gimg.inlineData), @json.encode(gimg))
+eq('图片 mimeType', gimg.inlineData.mimeType, 'image/png')
+
+gj := gemini.json('给我 JSON', {schema: {type: 'object', properties: {answer: {type: 'integer'}}}})
+eq('JSON 解析', gj.answer, 7)
+eq('responseMimeType', cap.gemini.generationConfig.responseMimeType, 'application/json')
+eq('responseSchema 大写', cap.gemini.generationConfig.responseSchema.type, 'OBJECT')
+eq('responseSchema 字段大写', cap.gemini.generationConfig.responseSchema.properties.answer.type, 'INTEGER')
+
+agentG := llm.Agent(gemini, {system: '天气助手', tools: [weather]})
+arG := agentG.run('深圳天气？')
+eq('Agent 文本', arG.text, '深圳 30 度')
+eq('Agent 步数', len(arG.steps), 1)
+eq('functionResponse', cap.gemini.contents[2].parts[0].functionResponse.name, 'getWeather')
+eq('工具 schema 大写', cap.gemini.tools[0].functionDeclarations[0].parameters.properties.city.type, 'STRING')
+
+ge := gemini.embed(['x', 'y'], {model: 'text-embedding-004'})
+eq('向量条数', len(ge.vectors), 2)
+
+// ---------------------------------------------------------------- 多轮与批量
+
+println('== 多轮 / 批量 / 其他 ==')
+conv := llm.Conversation(openai, {system: '记忆助手'})
+eq('第一轮', conv.ask('第一句'), 'echo:第一句')
+eq('第二轮', conv.ask('第二句'), 'echo:第二句')
+eq('历史条数', len(conv.messages()), 4)
+eq('历史第一条角色', conv.messages()[0].role, 'user')
+eq('system 仍在', cap.openai.messages[0].content, '记忆助手')
+conv.reset()
+eq('reset 后为空', len(conv.messages()), 0)
+
+results := llm.batch(['a', 'b', 'c'], {
+	provider:    'openai',
+	apiKey:      'k',
+	baseUrl:     'http://127.0.0.1:18990/v1',
+	model:       'gpt-mock',
+	retry:       0,
+	concurrency: 2,
+})
+eq('批量条数', len(results), 3)
+eq('批量顺序', results.map(x => x.text).join(','), 'echo:a,echo:b,echo:c')
+ok('批量全部成功', results.countIf(x => x.ok) == 3)
+
+llm.register('mockcorp', {adapter: 'openai', baseUrl: 'http://127.0.0.1:18990/v1', model: 'gpt-mock', envKeys: ['MOCKCORP_KEY']})
+mc := llm.Client('mockcorp', {apiKey: 'mk'})
+eq('自定义预设', mc.ask('自定义'), 'echo:自定义')
+
+eq('with 改模型', openai.with({model: 'other-model'}).info().model, 'other-model')
+
+expectError('未知厂商', () => llm.Client('no-such-provider', {apiKey: 'k'}), '未知的大模型厂商')
+expectError('缺少 Key', () => llm.Client({adapter: 'openai', baseUrl: 'x', model: 'y', envKeys: ['LLM_TEST_NO_SUCH_KEY']}), '缺少 API Key')
+expectError('provider 类型错误', () => llm.Client(42), 'provider')
+
+eq('extractJson 围栏', llm.extractJson('前言\n```json\n{"a": 1}\n```\n后记').a, 1)
+eq('extractJson 前后缀', llm.extractJson('结果：{"a": 2} 结束').a, 2)
+ok('extractJson 失败返回 undefined', isUndefined(llm.extractJson('没有 JSON')))
+
+// ---- 便捷函数与逃生舱
+
+opts := {provider: 'openai', apiKey: 'k', baseUrl: 'http://127.0.0.1:18990/v1', model: 'gpt-mock', retry: 0}
+eq('llm.ask', llm.ask('直接问', opts), 'echo:直接问')
+eq('llm.json', llm.json('给我 JSON', {...opts, schema: {type: 'object', properties: {answer: {type: 'integer'}}}}).answer, 42)
+
+quick := []
+llm.stream('流式', {...opts, onDelta: d => quick.push(d)})
+eq('llm.stream', quick.join('|'), '流式|回答')
+
+one := llm.embed('单条', opts)
+eq('单个输入向量', len(one.vectors), 1)
+eq('单个输入维度', len(one.vectors[0]), 2)
+
+plain := llm.Client('openai', {apiKey: 'k', baseUrl: 'http://127.0.0.1:18990/plain/v1', model: 'plain', retry: 0})
+plainDeltas := []
+plainR := plain.stream('走流式接口', {onDelta: d => plainDeltas.push(d)})
+eq('网关忽略 stream 时降级', plainR.text, '非流式兜底')
+eq('降级也触发 onDelta', plainDeltas.join(''), '非流式兜底')
+
+expectError('无 embedding 的厂商', () => {
+	llm.Client('deepseek', {apiKey: 'k'}).embed('x')
+}, '不提供 embedding')
+
+openai.chat('逃生舱', {extra: {max_tokens: 7, custom_flag: true}})
+eq('extra 覆盖请求体', cap.openai.max_tokens, 7)
+eq('extra 追加字段', cap.openai.custom_flag, true)
+
+conv2 := llm.Conversation(openai, {system: '流式记忆'})
+streamed := []
+conv2.stream('流式一轮', {onDelta: d => streamed.push(d)})
+eq('Conversation.stream 文本', streamed.join(''), '流式回答')
+eq('Conversation.stream 历史', len(conv2.messages()), 2)
+
+// ---------------------------------------------------------------- SSE 切分
+
+println('== SSE 字节切分 ==')
+ssePayload := bytes('data: {"t":"你好"}\n\ndata: [DONE]\n\n')
+sseParts := [ssePayload.slice(0, 13), ssePayload.slice(13, 14), ssePayload.slice(14)]
+seen := []
+core.readSse(makeFakeResponse(sseParts), ev => seen.push(ev.data), 4)
+eq('跨 chunk 的中文', seen[0], '{"t":"你好"}')
+eq('DONE 事件', seen[1], '[DONE]')
+
+hb := []
+core.readSse(makeFakeResponse([bytes(': heartbeat\n\ndata: {"x":1}\n\n')]), ev => hb.push(ev.data), 8)
+eq('忽略注释事件', hb.join('|'), '{"x":1}')
+
+crlf := []
+core.readSse(makeFakeResponse([bytes('data: {"y":2}\r\n\r\ndata: [DONE]\r\n\r\n')]), ev => crlf.push(ev.data), 64)
+eq('CRLF 分隔', crlf.join('|'), '{"y":2}|[DONE]')
+
+expectError('网络错误重试后报错', () => {
+	llm.Client('openai', {apiKey: 'k', baseUrl: 'http://127.0.0.1:1/v1', model: 'm', retry: 1, timeout: '2s'}).chat('x')
+}, '网络错误')
+
+// ---------------------------------------------------------------- 汇总
+
+println('')
+println('通过 ${passed}，失败 ${failed}')
+if failed > 0 {
+	@@os.Exit(1)
+}

@@ -1,0 +1,121 @@
+// agent.zgg —— 带工具自动循环的智能体
+//
+//   agent := llm.Agent(c, {
+//       system: '你是天气助手，需要数据时调用工具',
+//       tools:  [weather],
+//   })
+//   println(agent.run('北京今天多少度？').text)
+//
+// 循环逻辑：模型要调用工具 -> 本地执行 -> 把结果回填成 tool 消息 -> 再问模型，
+// 直到模型不再要工具或达到 maxSteps。
+
+core := import('./core')
+
+export class Agent {
+
+	__init__(client, options) {
+		options = options ?? {}
+		this.client = client
+		this.system = str(options.system ?? '')
+		this.tools = options.tools ?? []
+		this.maxSteps = options.maxSteps ?? 8
+		this.params = options.params ?? {}
+		this.onStep = options.onStep
+		this.debug = options.debug ?? false
+		this.maxToolResult = options.maxToolResult ?? 8000
+	}
+
+	// 返回 {text, steps, messages, usage, finishReason}
+	// steps 里每一步是 {step, name, arguments, result, ok}
+	run(input, params) {
+		params = {...this.params, ...(params ?? {})}
+		norm := core.normalizeMessages(input, {system: this.system})
+		messages := []
+		if norm.system != '' {
+			messages.push({role: 'system', content: norm.system})
+		}
+		messages += norm.messages
+
+		usage := core.newUsage()
+		steps := []
+
+		for step in 1..this.maxSteps {
+			stepParams := {...params, tools: this.tools, toolChoice: params.toolChoice ?? 'auto'}
+			r := this.client.chat(messages, stepParams)
+			core.addUsage(usage, r.usage)
+			calls := r.toolCalls ?? []
+			if len(calls) == 0 {
+				messages.push({role: 'assistant', content: r.text})
+				return {
+					text:         r.text,
+					steps:        steps,
+					messages:     messages,
+					usage:        usage,
+					finishReason: r.finishReason,
+				}
+			}
+			messages.push({role: 'assistant', content: r.text, toolCalls: calls})
+			for call in calls {
+				record := this._callTool(step, call)
+				steps.push(record)
+				if this.onStep {
+					this.onStep(record)
+				}
+				if this.debug {
+					println('[llm.agent] ${step}. ${record.name}(${core.encode(record.arguments ?? {})}) => ${core.clip(record.result, 200)}')
+				}
+				messages.push({
+					role:       'tool',
+					toolCallId: call.id,
+					name:       call.name,
+					// 工具返回可能很大（网页正文、SQL 结果），截断后再交给模型
+					content:    core.clip(record.result, this.maxToolResult),
+				})
+			}
+		}
+		assert false, 'llm.Agent 在 ${this.maxSteps} 步内没有给出最终答案（工具调用未收敛）'
+	}
+
+	_callTool(step, call) {
+		t := this._findTool(call.name)
+		if t == nil {
+			return {
+				step:      step,
+				name:      call.name,
+				arguments: call.arguments ?? {},
+				result:    '未定义的函数: ${call.name}',
+				ok:        false,
+			}
+		}
+		result := ''
+		ok := true
+		try {
+			value := t.handler(call.arguments ?? {})
+			result = when {
+				value is Str        -> value
+				value is Nil        -> ''
+				value == undefined  -> ''
+				else                -> core.encode(value)
+			}
+		} catch (e) {
+			ok = false
+			result = '工具执行失败: ' + e.message
+		}
+		return {
+			step:      step,
+			name:      call.name,
+			arguments: call.arguments ?? {},
+			result:    result,
+			ok:        ok,
+		}
+	}
+
+	_findTool(name) {
+		for t in this.tools {
+			if t.name == name {
+				return t
+			}
+		}
+		return nil
+	}
+}

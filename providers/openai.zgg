@@ -1,0 +1,381 @@
+// providers/openai.zgg —— OpenAI Chat Completions 协议
+//
+// 这个适配器同时覆盖所有 OpenAI 兼容服务：
+//   OpenAI / DeepSeek / Moonshot / 智谱 / 通义千问(兼容模式) / 火山方舟 /
+//   SiliconFlow / OpenRouter / Ollama / vLLM / one-api / LiteLLM / 自建网关
+//
+// 只有在请求/响应结构真的不一样时才需要新写适配器（anthropic / gemini）。
+
+core := import('../core')
+
+export func newAdapter(spec) {
+
+	preset := spec.preset ?? {}
+
+	baseHeaders := () => {
+		rv := {
+			'Content-Type': 'application/json',
+			'Accept':       'application/json',
+		}
+		for k, v in spec.headers ?? {} {
+			rv[k] = str(v)
+		}
+		key := str(spec.apiKey ?? '')
+		if key != '' {
+			authHeader := preset.authHeader ?? 'Authorization'
+			authPrefix := preset.authPrefix ?? 'Bearer '
+			rv[authHeader] = authPrefix + key
+		}
+		return rv
+	}
+
+	// ---------------------------------------------------------- 编码
+
+	encodeContent := content => {
+		if content is Str || core.isNil(content) {
+			return content ?? ''
+		}
+		parts := []
+		for p in content {
+			if p is Str {
+				parts.push({type: 'text', text: p})
+			} else if p.type == 'text' {
+				parts.push({type: 'text', text: str(p.text ?? '')})
+			} else if p.type == 'image' {
+				url := p.url
+				if core.isNil(url) {
+					url = 'data:${p.mime ?? 'image/png'};base64,${p.base64 ?? ''}'
+				}
+				parts.push({type: 'image_url', image_url: {url: url}})
+			} else {
+				parts.push(p)
+			}
+		}
+		return parts
+	}
+
+	encodeMessages := req => {
+		rv := []
+		if str(req.system ?? '').trim() != '' {
+			rv.push({role: 'system', content: req.system})
+		}
+		for m in req.messages {
+			item := {role: m.role}
+			calls := m.toolCalls ?? m.tool_calls
+			if m.role == 'tool' {
+				item.tool_call_id = str(m.toolCallId ?? '')
+				item.content = core.contentText(m.content)
+			} else if !core.isNil(calls) {
+				item.content = core.contentText(m.content)
+				item.tool_calls = calls.map(c => ({
+					id:   str(c.id ?? ''),
+					type: 'function',
+					function: {
+						name:      str(c.name ?? ''),
+						arguments: c.rawArguments ?? core.encode(c.arguments ?? {}),
+					},
+				}))
+			} else {
+				item.content = encodeContent(m.content)
+			}
+			rv.push(item)
+		}
+		return rv
+	}
+
+	encodeTools := tools => tools.map(t => ({
+		type: 'function',
+		function: {
+			name:        t.name,
+			description: t.description ?? '',
+			parameters:  t.parameters ?? {type: 'object', properties: {}},
+		},
+	}))
+
+	encodeToolChoice := choice => {
+		if core.isNil(choice) {
+			return 'auto'
+		}
+		if choice is Str {
+			return choice
+		}
+		if choice is Object {
+			return {type: 'function', function: {name: str(choice.name ?? '')}}
+		}
+		return 'auto'
+	}
+
+	encodeJsonMode := json => {
+		if json is Object {
+			return {
+				type:       'json_schema',
+				json_schema: {
+					name:   str(json.name ?? 'result'),
+					schema: json.schema ?? json,
+					// 默认不开启 strict：strict 模式要求 schema 里每个对象都写
+					// additionalProperties: false 且 required 覆盖全部字段，
+					// 否则 OpenAI 直接 400。需要强约束时显式传 {strict: true}。
+					strict: json.strict ?? false,
+				},
+			}
+		}
+		return {type: 'json_object'}
+	}
+
+	parseArguments := s => {
+		if core.isNil(s) {
+			return {}
+		}
+		if s is Object {
+			return s
+		}
+		r := core.tryDecode(str(s))
+		if r[0] && r[1] is Object {
+			return r[1]
+		}
+		return {}
+	}
+
+	usageOf := u => {
+		if core.isNil(u) {
+			return core.newUsage()
+		}
+		p := u.prompt_tokens ?? u.input_tokens ?? 0
+		c := u.completion_tokens ?? u.output_tokens ?? 0
+		return {
+			promptTokens:     p,
+			completionTokens: c,
+			totalTokens:      u.total_tokens ?? p + c,
+		}
+	}
+
+	// ---------------------------------------------------------- 请求
+
+	chatUrl := () => {
+		url := core.joinUrl(spec.baseUrl, preset.chatPath ?? '/chat/completions')
+		if preset.query is Object {
+			url += '?' + @url.encodeForm(preset.query)
+		}
+		return url
+	}
+
+	return {
+		name: 'openai',
+
+		chatRequest: (req, stream) => {
+			body := {
+				model:    req.model,
+				messages: encodeMessages(req),
+			}
+			if !core.isNil(req.temperature) {
+				body.temperature = req.temperature
+			}
+			if !core.isNil(req.topP) {
+				body.top_p = req.topP
+			}
+			if !core.isNil(req.maxTokens) {
+				body[preset.maxTokensKey ?? 'max_tokens'] = req.maxTokens
+			}
+			if !core.isNil(req.stop) {
+				body.stop = req.stop is Str ? [req.stop] : req.stop
+			}
+			if !core.isNil(req.seed) {
+				body.seed = req.seed
+			}
+			if len(req.tools ?? []) > 0 {
+				body.tools = encodeTools(req.tools)
+				body.tool_choice = encodeToolChoice(req.toolChoice)
+			}
+			if !core.isNil(req.json) && req.json != false {
+				body.response_format = encodeJsonMode(req.json)
+			}
+			if req.extra is Object {
+				body = {...body, ...req.extra}
+			}
+			if stream {
+				body.stream = true
+				if preset.streamUsage != false {
+					body.stream_options = {include_usage: true}
+				}
+			}
+			headers := baseHeaders()
+			headers.Accept = stream ? 'text/event-stream' : 'application/json'
+			return {
+				url:     chatUrl(),
+				headers: headers,
+				body:    body,
+				model:   req.model,
+				stream:  stream,
+			}
+		},
+
+		// ------------------------------------------------------ 非流式响应
+
+		chatParse: text => {
+			body := core.decodeJson(text)
+			choices := body.choices ?? []
+			assert len(choices) > 0, '响应中没有 choices: ${core.clip(text, 400)}'
+			ch := choices[0]
+			msg := ch.message ?? {}
+			calls := (msg.tool_calls ?? []).map(tc => {
+				fn := tc.function ?? {}
+				return {
+					id:           str(tc.id ?? ''),
+					name:         str(fn.name ?? ''),
+					arguments:    parseArguments(fn.arguments),
+					rawArguments: str(fn.arguments ?? ''),
+				}
+			})
+			return {
+				text:         core.contentText(msg.content),
+				reasoning:    str(msg.reasoning_content ?? msg.reasoning ?? ''),
+				toolCalls:    calls,
+				finishReason: str(ch.finish_reason ?? ''),
+				usage:        usageOf(body.usage),
+				model:        str(body.model ?? ''),
+				raw:          body,
+			}
+		},
+
+		// ------------------------------------------------------ 流式响应
+
+		newStreamState: () => {
+			return {
+				text:         '',
+				reasoning:    '',
+				toolBuffers:  {},
+				usage:        core.newUsage(),
+				finishReason: '',
+				model:        '',
+			}
+		},
+
+		streamEvent: (state, ev, params) => {
+			data := ev.data
+			if core.isNil(data) || data == '' {
+				return
+			}
+			if data.trim() == '[DONE]' {
+				return 'done'
+			}
+			r := core.tryDecode(data)
+			if !r[0] {
+				// 少数网关会在流里插心跳/纯文本，直接忽略，原事件仍会通过 onEvent 暴露
+				return
+			}
+			chunk := r[1]
+			if !core.isNil(chunk.error) {
+				err := chunk.error
+				assert false, 'llm 流式错误 [${spec.name}]: ${err.message ?? core.encode(err)}'
+			}
+			if !core.isNil(chunk.model) {
+				state.model = str(chunk.model)
+			}
+			if !core.isNil(chunk.usage) {
+				// 有的网关只在首个 chunk 给 prompt_tokens、末个 chunk 给 completion_tokens，
+				// 所以按字段合并，而不是整体覆盖
+				u := chunk.usage
+				pt := u.prompt_tokens ?? u.input_tokens
+				ct := u.completion_tokens ?? u.output_tokens
+				if !core.isNil(pt) {
+					state.usage.promptTokens = pt
+				}
+				if !core.isNil(ct) {
+					state.usage.completionTokens = ct
+				}
+				state.usage.totalTokens = u.total_tokens ?? state.usage.promptTokens + state.usage.completionTokens
+			}
+			choices := chunk.choices ?? []
+			if len(choices) == 0 {
+				return
+			}
+			ch := choices[0]
+			delta := ch.delta ?? {}
+
+			piece := core.contentText(delta.content)
+			if piece != '' {
+				state.text += piece
+				params.onDelta?.(piece)
+			}
+			reason := delta.reasoning_content ?? delta.reasoning
+			if !core.isNil(reason) && str(reason) != '' {
+				state.reasoning += str(reason)
+				params.onReasoning?.(str(reason))
+			}
+			if !core.isNil(ch.finish_reason) {
+				state.finishReason = str(ch.finish_reason)
+			}
+			for tc in delta.tool_calls ?? [] {
+				idx := str(tc.index ?? 0)
+				buf := state.toolBuffers[idx]
+				if core.isNil(buf) {
+					buf = {id: '', name: '', rawArguments: ''}
+					state.toolBuffers[idx] = buf
+				}
+				if !core.isNil(tc.id) {
+					buf.id = str(tc.id)
+				}
+				fn := tc.function ?? {}
+				if !core.isNil(fn.name) {
+					buf.name = buf.name + str(fn.name)
+				}
+				if !core.isNil(fn.arguments) {
+					buf.rawArguments = buf.rawArguments + str(fn.arguments)
+				}
+			}
+		},
+
+		streamResult: state => {
+			keys := state.toolBuffers.keys()
+			keys.sort(k => int(k))
+			calls := []
+			for k in keys {
+				buf := state.toolBuffers[k]
+				calls.push({
+					id:           buf.id,
+					name:         buf.name,
+					arguments:    parseArguments(buf.rawArguments),
+					rawArguments: buf.rawArguments,
+				})
+			}
+			return {
+				text:         state.text,
+				reasoning:    state.reasoning,
+				toolCalls:    calls,
+				finishReason: state.finishReason,
+				usage:        state.usage,
+				model:        state.model,
+				raw:          nil,
+			}
+		},
+
+		// ------------------------------------------------------ 向量
+
+		embedRequest: req => {
+			body := {model: req.model, input: req.input}
+			if req.extra is Object {
+				body = {...body, ...req.extra}
+			}
+			headers := baseHeaders()
+			return {
+				url:     core.joinUrl(spec.baseUrl, preset.embedPath ?? '/embeddings'),
+				headers: headers,
+				body:    body,
+				model:   req.model,
+				stream:  false,
+			}
+		},
+
+		embedParse: text => {
+			body := core.decodeJson(text)
+			data := body.data ?? []
+			data.sort(d => d.index ?? 0)
+			return {
+				vectors: data.map(d => d.embedding),
+				usage:   usageOf(body.usage),
+				model:   str(body.model ?? ''),
+				raw:     body,
+			}
+		},
+	}
+}

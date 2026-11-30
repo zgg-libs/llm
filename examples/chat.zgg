@@ -1,0 +1,20 @@
+// chat.zgg —— 最常用的三种写法：一问一答、多轮、结构化输出
+//
+//   export DEEPSEEK_API_KEY=sk-xxx
+//   zgg examples/chat.zgg
+
+llm := import('../index')
+
+c := llm.Client('deepseek', {})
+
+println('--- 一问一答 ---')
+println(c.ask('用一句话介绍 ZGG 这门语言'))
+
+println('--- 多轮对话 ---')
+conv := llm.Conversation(c, {system: '你是一个简洁的中文助手，回答不超过三句话'})
+println(conv.ask('ZGG 是什么？'))
+println(conv.ask('它和 Go 是什么关系？'))
+
+println('--- 结构化输出 ---')
+p := c.json('虚构一个城市，给出名字和人口（数字），只输出 JSON')
+println(p.name, p.population)

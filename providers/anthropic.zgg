@@ -1,0 +1,342 @@
+// providers/anthropic.zgg —— Anthropic Messages 协议
+//
+// 与 OpenAI 的差异：
+//   - system 是顶层字段，不出现在 messages 里
+//   - 消息内容必须是内容块数组（text / image / tool_use / tool_result）
+//   - 鉴权用 x-api-key + anthropic-version，而不是 Authorization
+//   - max_tokens 必填
+//   - 没有 response_format，结构化输出只能靠提示词约束
+
+core := import('../core')
+
+export func newAdapter(spec) {
+
+	preset := spec.preset ?? {}
+
+	headers := () => {
+		rv := {
+			'Content-Type':      'application/json',
+			'Accept':            'application/json',
+			'x-api-key':         str(spec.apiKey ?? ''),
+			'anthropic-version': str(preset.version ?? '2023-06-01'),
+		}
+		for k, v in spec.headers ?? {} {
+			rv[k] = str(v)
+		}
+		return rv
+	}
+
+	// ---------------------------------------------------------- 编码
+
+	encodeContent := content => {
+		if content is Str || core.isNil(content) {
+			return [{type: 'text', text: content ?? ''}]
+		}
+		parts := []
+		for p in content {
+			if p is Str {
+				parts.push({type: 'text', text: p})
+			} else if p.type == 'text' {
+				parts.push({type: 'text', text: str(p.text ?? '')})
+			} else if p.type == 'image' {
+				if core.isNil(p.url) {
+					parts.push({
+						type:   'image',
+						source: {
+							type:       'base64',
+							media_type: p.mime ?? 'image/png',
+							data:       p.base64 ?? '',
+						},
+					})
+				} else {
+					parts.push({type: 'image', source: {type: 'url', url: p.url}})
+				}
+			} else {
+				parts.push(p)
+			}
+		}
+		return parts
+	}
+
+	// tool_result 必须放在 user 消息里，且同一轮的多个结果要合并成一条
+	encodeMessages := messages => {
+		rv := []
+		pendingResults := nil
+		for m in messages {
+			if m.role == 'tool' {
+				block := {
+					type:        'tool_result',
+					tool_use_id: str(m.toolCallId ?? ''),
+					content:     core.contentText(m.content),
+				}
+				if pendingResults == nil {
+					pendingResults = []
+					rv.push({role: 'user', content: pendingResults})
+				}
+				pendingResults.push(block)
+				continue
+			}
+			pendingResults = nil
+			if m.role == 'assistant' {
+				blocks := []
+				text := core.contentText(m.content)
+				if text != '' {
+					blocks.push({type: 'text', text: text})
+				}
+				for c in m.toolCalls ?? m.tool_calls ?? [] {
+					blocks.push({
+						type:  'tool_use',
+						id:    str(c.id ?? ''),
+						name:  str(c.name ?? ''),
+						input: c.arguments ?? {},
+					})
+				}
+				if len(blocks) == 0 {
+					blocks.push({type: 'text', text: ''})
+				}
+				rv.push({role: 'assistant', content: blocks})
+			} else {
+				rv.push({role: 'user', content: encodeContent(m.content)})
+			}
+		}
+		return rv
+	}
+
+	encodeTools := tools => tools.map(t => ({
+		name:         t.name,
+		description:  t.description ?? '',
+		input_schema: t.parameters ?? {type: 'object', properties: {}},
+	}))
+
+	encodeToolChoice := choice => {
+		if core.isNil(choice) {
+			return {type: 'auto'}
+		}
+		if choice is Str {
+			if choice == 'any' || choice == 'required' {
+				return {type: 'any'}
+			}
+			if choice == 'none' {
+				return {type: 'none'}
+			}
+			return {type: 'auto'}
+		}
+		if choice is Object {
+			return {type: 'tool', name: str(choice.name ?? '')}
+		}
+		return {type: 'auto'}
+	}
+
+	parseArguments := s => {
+		if core.isNil(s) {
+			return {}
+		}
+		if s is Object {
+			return s
+		}
+		r := core.tryDecode(str(s))
+		if r[0] && r[1] is Object {
+			return r[1]
+		}
+		return {}
+	}
+
+	usageOf := u => {
+		if core.isNil(u) {
+			return core.newUsage()
+		}
+		p := u.input_tokens ?? 0
+		c := u.output_tokens ?? 0
+		return {promptTokens: p, completionTokens: c, totalTokens: p + c}
+	}
+
+	return {
+		name: 'anthropic',
+
+		chatRequest: (req, stream) => {
+			body := {
+				model:      req.model,
+				max_tokens: req.maxTokens ?? preset.maxTokens ?? 4096,
+				messages:   encodeMessages(req.messages),
+			}
+			if str(req.system ?? '').trim() != '' {
+				body.system = req.system
+			}
+			if !core.isNil(req.temperature) {
+				body.temperature = req.temperature
+			}
+			if !core.isNil(req.topP) {
+				body.top_p = req.topP
+			}
+			if !core.isNil(req.stop) {
+				body.stop_sequences = req.stop is Str ? [req.stop] : req.stop
+			}
+			noTools := req.toolChoice is Str && req.toolChoice == 'none'
+			if len(req.tools ?? []) > 0 && !noTools {
+				body.tools = encodeTools(req.tools)
+				body.tool_choice = encodeToolChoice(req.toolChoice)
+			}
+			if !core.isNil(req.json) && req.json != false {
+				hint := '只输出一个合法的 JSON 值，不要包含解释文字或 Markdown 代码围栏。'
+				body.system = str(body.system ?? '') == '' ? hint : str(body.system) + '\n\n' + hint
+			}
+			if req.extra is Object {
+				body = {...body, ...req.extra}
+			}
+			body.stream = stream
+			hdrs := headers()
+			hdrs.Accept = stream ? 'text/event-stream' : 'application/json'
+			return {
+				url:     core.joinUrl(spec.baseUrl, preset.chatPath ?? '/messages'),
+				headers: hdrs,
+				body:    body,
+				model:   req.model,
+				stream:  stream,
+			}
+		},
+
+		chatParse: text => {
+			body := core.decodeJson(text)
+			texts := []
+			thinkings := []
+			calls := []
+			for b in body.content ?? [] {
+				if b.type == 'text' {
+					texts.push(str(b.text ?? ''))
+				} else if b.type == 'thinking' {
+					thinkings.push(str(b.thinking ?? ''))
+				} else if b.type == 'tool_use' {
+					calls.push({
+						id:           str(b.id ?? ''),
+						name:         str(b.name ?? ''),
+						arguments:    parseArguments(b.input),
+						rawArguments: core.encode(b.input ?? {}),
+					})
+				}
+			}
+			return {
+				text:         texts.join(''),
+				reasoning:    thinkings.join(''),
+				toolCalls:    calls,
+				finishReason: str(body.stop_reason ?? ''),
+				usage:        usageOf(body.usage),
+				model:        str(body.model ?? ''),
+				raw:          body,
+			}
+		},
+
+		newStreamState: () => {
+			return {
+				text:         '',
+				reasoning:    '',
+				toolBuffers:  {},
+				usage:        core.newUsage(),
+				finishReason: '',
+				model:        '',
+			}
+		},
+
+		streamEvent: (state, ev, params) => {
+			if core.isNil(ev.data) || ev.data == '' {
+				return
+			}
+			r := core.tryDecode(ev.data)
+			if !r[0] {
+				return
+			}
+			body := r[1]
+			kind := ev.event
+			if kind == '' {
+				kind = str(body.type ?? '')
+			}
+
+			if kind == 'message_start' {
+				msg := body.message ?? {}
+				if !core.isNil(msg.model) {
+					state.model = str(msg.model)
+				}
+				u := msg.usage ?? {}
+				if !core.isNil(u.input_tokens) {
+					state.usage.promptTokens = u.input_tokens
+					state.usage.totalTokens = state.usage.promptTokens + state.usage.completionTokens
+				}
+			} else if kind == 'content_block_start' {
+				idx := str(body.index ?? 0)
+				block := body.content_block ?? {}
+				if block.type == 'tool_use' {
+					state.toolBuffers[idx] = {
+						id:           str(block.id ?? ''),
+						name:         str(block.name ?? ''),
+						rawArguments: '',
+					}
+				}
+			} else if kind == 'content_block_delta' {
+				idx := str(body.index ?? 0)
+				d := body.delta ?? {}
+				if d.type == 'text_delta' {
+					piece := str(d.text ?? '')
+					state.text += piece
+					params.onDelta?.(piece)
+				} else if d.type == 'thinking_delta' {
+					piece := str(d.thinking ?? '')
+					state.reasoning += piece
+					params.onReasoning?.(piece)
+				} else if d.type == 'input_json_delta' {
+					buf := state.toolBuffers[idx]
+					if core.isNil(buf) {
+						buf = {id: '', name: '', rawArguments: ''}
+						state.toolBuffers[idx] = buf
+					}
+					buf.rawArguments = buf.rawArguments + str(d.partial_json ?? '')
+				}
+			} else if kind == 'message_delta' {
+				d := body.delta ?? {}
+				if !core.isNil(d.stop_reason) {
+					state.finishReason = str(d.stop_reason)
+				}
+				u := body.usage ?? {}
+				if !core.isNil(u.output_tokens) {
+					state.usage.completionTokens = u.output_tokens
+					state.usage.totalTokens = state.usage.promptTokens + u.output_tokens
+				}
+			} else if kind == 'message_stop' {
+				return 'done'
+			} else if kind == 'error' {
+				err := body.error ?? {}
+				assert false, 'llm 流式错误 [${spec.name}]: ${err.message ?? err.type ?? ev.data}'
+			}
+		},
+
+		streamResult: state => {
+			keys := state.toolBuffers.keys()
+			keys.sort(k => int(k))
+			calls := []
+			for k in keys {
+				buf := state.toolBuffers[k]
+				calls.push({
+					id:           buf.id,
+					name:         buf.name,
+					arguments:    parseArguments(buf.rawArguments),
+					rawArguments: buf.rawArguments,
+				})
+			}
+			return {
+				text:         state.text,
+				reasoning:    state.reasoning,
+				toolCalls:    calls,
+				finishReason: state.finishReason,
+				usage:        state.usage,
+				model:        state.model,
+				raw:          nil,
+			}
+		},
+
+		embedRequest: req => {
+			assert false, 'Anthropic 不提供 embedding 接口，请改用 openai / qwen / zhipu / gemini 等'
+		},
+
+		embedParse: text => {
+			assert false, 'Anthropic 不提供 embedding 接口'
+		},
+	}
+}

@@ -1,0 +1,139 @@
+// presets.zgg —— 厂商预设
+//
+// 一个预设就是"接这家要用哪个协议 + 哪个地址 + 默认哪个模型 + 从哪个环境变量找 key"。
+// 绝大多数国产模型都提供 OpenAI 兼容接口，所以 adapter 统一是 'openai'；
+// 只有 Anthropic 和 Gemini 需要各自的协议适配器。
+//
+// 想接一个没列出来的服务（vLLM、one-api、LiteLLM、公司内网网关……）有两种做法：
+//   1. llm.Client('openai', {baseUrl: 'http://内网:8000/v1', model: '...'})
+//   2. llm.register('mycorp', {...}) 注册成新预设，之后就能 llm.Client('mycorp')
+
+export defaultName := 'deepseek'
+
+export presets := {
+
+	openai: {
+		adapter:   'openai',
+		label:     'OpenAI',
+		baseUrl:   'https://api.openai.com/v1',
+		model:     'gpt-4o',
+		embedModel: 'text-embedding-3-small',
+		envKeys:   ['OPENAI_API_KEY'],
+		docs:      'https://platform.openai.com/docs/api-reference',
+	},
+
+	deepseek: {
+		adapter:   'openai',
+		label:     'DeepSeek',
+		baseUrl:   'https://api.deepseek.com/v1',
+		model:     'deepseek-chat',
+		envKeys:   ['DEEPSEEK_API_KEY'],
+		noEmbedding: true,
+		docs:      'https://api-docs.deepseek.com',
+	},
+
+	moonshot: {
+		adapter:   'openai',
+		label:     'Moonshot Kimi',
+		baseUrl:   'https://api.moonshot.cn/v1',
+		model:     'moonshot-v1-8k',
+		envKeys:   ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
+		streamUsage: false,
+		noEmbedding: true,
+		docs:      'https://platform.moonshot.cn/docs',
+	},
+
+	zhipu: {
+		adapter:   'openai',
+		label:     '智谱 GLM',
+		baseUrl:   'https://open.bigmodel.cn/api/paas/v4',
+		model:     'glm-4-flash',
+		embedModel: 'embedding-3',
+		envKeys:   ['ZHIPU_API_KEY', 'GLM_API_KEY'],
+		streamUsage: false,
+		docs:      'https://open.bigmodel.cn/dev/api',
+	},
+
+	qwen: {
+		adapter:   'openai',
+		label:     '阿里通义千问',
+		baseUrl:   'https://dashscope.aliyuncs.com/compatible-mode/v1',
+		model:     'qwen-plus',
+		embedModel: 'text-embedding-v3',
+		envKeys:   ['DASHSCOPE_API_KEY', 'QWEN_API_KEY'],
+		docs:      'https://help.aliyun.com/zh/model-studio',
+	},
+
+	doubao: {
+		adapter:   'openai',
+		label:     '火山方舟豆包',
+		baseUrl:   'https://ark.cn-beijing.volces.com/api/v3',
+		model:     'doubao-1-5-pro-32k-250115',
+		embedModel: 'doubao-embedding',
+		envKeys:   ['ARK_API_KEY', 'DOUBAO_API_KEY'],
+		docs:      'https://www.volcengine.com/docs/82379',
+	},
+
+	siliconflow: {
+		adapter:   'openai',
+		label:     'SiliconFlow 硅基流动',
+		baseUrl:   'https://api.siliconflow.cn/v1',
+		model:     'Qwen/Qwen2.5-7B-Instruct',
+		embedModel: 'BAAI/bge-m3',
+		envKeys:   ['SILICONFLOW_API_KEY'],
+		docs:      'https://docs.siliconflow.cn',
+	},
+
+	openrouter: {
+		adapter:   'openai',
+		label:     'OpenRouter',
+		baseUrl:   'https://openrouter.ai/api/v1',
+		model:     'openai/gpt-4o-mini',
+		envKeys:   ['OPENROUTER_API_KEY'],
+		noEmbedding: true,
+		docs:      'https://openrouter.ai/docs',
+	},
+
+	ollama: {
+		adapter:     'openai',
+		label:       'Ollama 本地',
+		baseUrl:     'http://127.0.0.1:11434/v1',
+		model:       'qwen2.5:7b',
+		embedModel:  'nomic-embed-text',
+		envKeys:     ['OLLAMA_API_KEY'],
+		requireKey:  false,
+		streamUsage: false,
+		docs:        'https://github.com/ollama/ollama/blob/main/docs/openai.md',
+	},
+
+	anthropic: {
+		adapter:   'anthropic',
+		label:     'Anthropic Claude',
+		baseUrl:   'https://api.anthropic.com/v1',
+		model:     'claude-sonnet-4-5',
+		maxTokens: 8192,
+		version:   '2023-06-01',
+		envKeys:   ['ANTHROPIC_API_KEY'],
+		noEmbedding: true,
+		docs:      'https://docs.anthropic.com/en/api',
+	},
+
+	gemini: {
+		adapter:    'gemini',
+		label:      'Google Gemini',
+		baseUrl:    'https://generativelanguage.googleapis.com/v1beta',
+		model:      'gemini-2.5-flash',
+		embedModel: 'gemini-embedding-001',
+		envKeys:    ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+		docs:       'https://ai.google.dev/gemini-api/docs',
+	},
+
+}
+
+export func names() {
+	return presets.keys().sort(k => k)
+}
+
+export func get(name) {
+	return presets[name]
+}

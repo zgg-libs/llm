@@ -1,0 +1,299 @@
+// client.zgg —— 统一客户端
+//
+// 一个 Client 绑定"哪家厂商 + 哪个模型 + 哪个 key"，之后所有调用都走同一套参数：
+//
+//   c := llm.Client('deepseek', {apiKey: '...'})
+//   c.ask('你好')                         // 直接拿文本
+//   c.chat('你好')                        // 拿完整结果（usage / toolCalls / raw）
+//   c.stream('写首诗', {onDelta: printf})  // 流式
+//   c.json('输出 {"ok": true}')            // 结构化输出
+//   c.embed('一段文本')                    // 向量
+//
+// 厂商差异全部由 providers/ 下的适配器抹平。
+
+presets := import('./presets')
+core := import('./core')
+
+adapters := {
+	openai:    import('./providers/openai').newAdapter,
+	anthropic: import('./providers/anthropic').newAdapter,
+	gemini:    import('./providers/gemini').newAdapter,
+}
+
+export class Client {
+
+	// provider: 预设名（'deepseek' 'openai' 'anthropic' ...）或自定义配置对象
+	// options:  apiKey / baseUrl / model / timeout / retry / headers / params / debug ...
+	__init__(provider, options) {
+		options = options ?? {}
+		base := {}
+		if provider is Str {
+			base = presets.presets[provider]
+			assert !core.isNil(base), '未知的大模型厂商 "${provider}"，可选: ${presets.names().join(', ')}'
+			base = {...base, name: provider}
+		} else if provider is Object {
+			base = provider
+		} else {
+			assert false, 'provider 必须是厂商预设名或配置对象'
+		}
+
+		adapterName := str(options.adapter ?? base.adapter ?? 'openai')
+		assert !core.isNil(adapters[adapterName]), '不支持的接入协议 "${adapterName}"，可选: openai / anthropic / gemini'
+
+		envKeys := base.envKeys ?? []
+		apiKey := options.apiKey
+		if core.isBlank(apiKey) {
+			apiKey = core.firstEnv(envKeys)
+		}
+		if core.isBlank(apiKey) {
+			apiKey = core.firstEnv(['LLM_API_KEY'])
+		}
+		if core.isBlank(apiKey) && base.requireKey != false {
+			hint := len(envKeys) > 0 ? envKeys.join(' 或 ') : 'LLM_API_KEY'
+			assert false, '缺少 API Key（${base.label ?? provider}）：传入 apiKey，或设置环境变量 ${hint}'
+		}
+
+		baseUrl := str(options.baseUrl ?? base.baseUrl ?? '').trim()
+		assert baseUrl != '', '缺少 baseUrl（${base.label ?? provider}）'
+		model := str(options.model ?? base.model ?? '').trim()
+
+		this.options = options
+		this.params = options.params ?? {}
+		this.retry = options.retry ?? 2
+		this.timeout = core.timeoutText(options.timeout, '120s')
+		this.streamTimeout = core.timeoutText(options.streamTimeout, '600s')
+		this.spec = {
+			name:    str(base.name ?? base.label ?? adapterName),
+			adapter: adapterName,
+			baseUrl: baseUrl,
+			model:   model,
+			apiKey:  str(apiKey ?? '').trim(),
+			headers: {...(base.headers ?? {}), ...(options.headers ?? {})},
+			options: options,
+			preset:  base,
+		}
+		this.adapter = adapters[adapterName](this.spec)
+		if options.debug {
+			println('[llm] ${this.spec.name} adapter=${adapterName} model=${model} baseUrl=${baseUrl}')
+		}
+	}
+
+	// ------------------------------------------------------------ 基本信息
+
+	info() {
+		return {
+			provider: this.spec.name,
+			adapter:  this.spec.adapter,
+			model:    this.spec.model,
+			baseUrl:  this.spec.baseUrl,
+			timeout:  this.timeout,
+			retry:    this.retry,
+		}
+	}
+
+	// 基于当前客户端派生一个新客户端：c.with({model: 'deepseek-reasoner'})
+	with(overrides) {
+		overrides = overrides ?? {}
+		opts := {...this.options, ...overrides}
+		opts.apiKey = overrides.apiKey ?? this.spec.apiKey
+		opts.baseUrl = overrides.baseUrl ?? this.spec.baseUrl
+		opts.model = overrides.model ?? this.spec.model
+		return Client(this.spec.preset, opts)
+	}
+
+	// ------------------------------------------------------------ 对话
+
+	// 返回完整结果：
+	//   {text, reasoning, toolCalls, usage, finishReason, model, provider, latencyMs, raw}
+	chat(input, params) {
+		params = this._params(params)
+		req := this._request(input, params)
+		begin := core.nowMs()
+		rsp := this._send(req, false, params)
+		text := rsp.text()
+		result := this.adapter.chatParse(text)
+		result.provider = this.spec.name
+		if core.isBlank(result.model) {
+			result.model = req.model
+		}
+		result.latencyMs = core.nowMs() - begin
+		return result
+	}
+
+	// 只要文本：println(c.ask('你好'))
+	ask(input, params) {
+		return this.chat(input, params).text
+	}
+
+	// 流式：params 里可用 onDelta(text) / onReasoning(text) / onEvent(event)
+	// 返回与 chat 相同结构的结果（text 是拼接后的完整文本）
+	stream(input, params) {
+		self := this
+		params = this._params(params)
+		req := this._request(input, params)
+		begin := core.nowMs()
+		rsp := this._send(req, true, params)
+		// 有的网关会忽略 stream，直接回一个完整 JSON；这时退回非流式解析
+		if str(rsp.header('Content-Type') ?? '').lower().indexOf('event-stream') < 0 {
+			text := rsp.text()
+			result := this.adapter.chatParse(text)
+			result.provider = this.spec.name
+			if core.isBlank(result.model) {
+				result.model = req.model
+			}
+			result.latencyMs = core.nowMs() - begin
+			if result.text != '' {
+				params.onDelta?.(result.text)
+			}
+			return result
+		}
+		state := this.adapter.newStreamState()
+		core.readSse(rsp, ev => {
+			params.onEvent?.(ev)
+			return self.adapter.streamEvent(state, ev, params)
+		})
+		rsp.close()
+		result := this.adapter.streamResult(state)
+		result.provider = this.spec.name
+		if core.isBlank(result.model) {
+			result.model = req.model
+		}
+		result.latencyMs = core.nowMs() - begin
+		return result
+	}
+
+	// 结构化输出：模型必须返回 JSON，这里解析后直接给出 ZGG 值
+	//   user := c.json('给我一个用户，字段 name/age', {schema: {type: 'object', ...}})
+	json(input, params) {
+		params = this._params(params)
+		if core.isNil(params.json) {
+			params.json = params.schema ?? true
+		}
+		r := this.chat(input, params)
+		v := core.extractJson(r.text)
+		assert v != undefined, '模型没有返回可解析的 JSON: ${core.clip(r.text, 400)}'
+		return v
+	}
+
+	// ------------------------------------------------------------ 向量
+
+	embed(input, params) {
+		params = this._params(params)
+		texts := input
+		if input is Str {
+			texts = [input]
+		}
+		assert texts is Array && len(texts) > 0, 'embed 需要字符串或非空字符串数组'
+		if this.spec.preset.noEmbedding == true && core.isBlank(params.model) {
+			assert false, '${this.spec.name} 不提供 embedding 接口，请改用 openai / qwen / zhipu / doubao / siliconflow / gemini'
+		}
+		model := str(params.model ?? this.options.embedModel ?? this.spec.preset.embedModel ?? this.spec.model).trim()
+		assert model != '', 'embed 需要一个 embedding 模型名'
+		req := {model: model, input: texts, extra: params.extra}
+		built := this.adapter.embedRequest(req)
+		rsp := this._sendBuilt(built, false, params)
+		result := this.adapter.embedParse(rsp.text())
+		result.provider = this.spec.name
+		if core.isBlank(result.model) {
+			result.model = model
+		}
+		return result
+	}
+
+	// ------------------------------------------------------------ 内部
+
+	_params(params) {
+		return {...this.params, ...(params ?? {})}
+	}
+
+	_request(input, params) {
+		norm := core.normalizeMessages(input, params)
+		model := str(params.model ?? this.spec.model).trim()
+		assert model != '', '当前客户端没有默认模型，请在构造参数或本次调用里传 model'
+		return {
+			model:       model,
+			system:      norm.system,
+			messages:    norm.messages,
+			temperature: params.temperature,
+			topP:        params.topP,
+			maxTokens:   params.maxTokens,
+			stop:        params.stop,
+			tools:       params.tools ?? [],
+			toolChoice:  params.toolChoice,
+			json:        params.json,
+			seed:        params.seed,
+			extra:       params.extra,
+		}
+	}
+
+	_send(req, stream, params) {
+		return this._sendBuilt(this.adapter.chatRequest(req, stream), stream, params)
+	}
+
+	_sendBuilt(built, stream, params) {
+		payload := str(built.bodyText ?? core.encode(built.body))
+		timeoutText := stream
+			? core.timeoutText(params.streamTimeout, this.streamTimeout)
+			: core.timeoutText(params.timeout, this.timeout)
+		model := built.model ?? this.spec.model
+
+		attempt := 0
+		while attempt <= this.retry {
+			attempt++
+			errMsg := ''
+			rsp := nil
+			try {
+				rsp = this._rawPost(built, payload, timeoutText, params)
+			} catch (e) {
+				errMsg = e.message
+			}
+			if errMsg != '' {
+				if attempt <= this.retry {
+					this._backoff(attempt, '网络错误: ' + core.clip(errMsg, 160), params)
+					continue
+				}
+				assert false, 'llm 请求失败 [${this.spec.name}/${model}] 网络错误: ${errMsg}'
+			}
+
+			status := rsp.statusCode
+			if status >= 200 && status < 300 {
+				return rsp
+			}
+			body := rsp.text()
+			if core.isRetryable(status) && attempt <= this.retry {
+				this._backoff(attempt, 'HTTP ${status}', params)
+				continue
+			}
+			assert false, core.errorText(this.spec.name, model, status, body)
+		}
+	}
+
+	_rawPost(built, payload, timeoutText, params) {
+		// 头统一按小写合并：HTTP 头大小写不敏感，这样 params.headers 能真正覆盖预设头
+		headers := {}
+		for k, v in built.headers ?? {} {
+			headers[k.lower()] = str(v)
+		}
+		for k, v in params.headers ?? {} {
+			headers[k.lower()] = str(v)
+		}
+		req := @http.Request('POST', built.url)
+		for k, v in headers {
+			req.header(k, v)
+		}
+		req.data(bytes(payload))
+		req.timeout(timeoutText)
+		return req.call()
+	}
+
+	_backoff(attempt, reason, params) {
+		waitMs := min(8000, 500 * (2 ** (attempt - 1)))
+		if params.onRetry {
+			params.onRetry({attempt: attempt, reason: reason, waitMs: waitMs})
+		}
+		if this.options.debug {
+			println('[llm] 第 ${attempt} 次重试（${reason}），等待 ${waitMs}ms')
+		}
+		core.sleepMs(waitMs)
+	}
+}
